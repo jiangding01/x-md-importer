@@ -7,6 +7,10 @@
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-11-30
+
+> 补丁版本,只修一个标题问题;也是首次上架 Chrome 应用商店使用的版本。真机验证按发版清单 R-A15「附加 2」①–⑥ 全部通过。单测 930 → **949**。0.5.1 已知局限 ⑦ 里「守护结果通知侧边栏计划在 0.5.2 补上」顺延到 0.5.3。
+
 ### 修复
 
 - **在改过标题的文章里新建草稿后导入,不再误弹「编辑器已有标题」(2026-11-30 真机复现)**:在文章 A 的编辑页里改过标题(手动输入或插件设置标题)后不刷新、直接点「新建」,X 会把 A 的最新标题带进新草稿 B 的标题框,但并不保存——草稿列表里 B 仍是「(Needs title)」,切到别篇再切回 B 标题框就变回空(关闭插件同样复现,是 X 自身的行为)。插件此前把这个残留当成「编辑器已有标题」:「询问」模式弹出覆盖询问,「保留原标题」模式直接跳过,新草稿一直没有标题。现在插件在页面里记录每篇文章最后的标题:标题框内容与上一篇的标题相同、是本次页面加载第一次进入的文章、且进入之后没有手动改过时,视为残留、按没有标题处理,直接写入新标题,不再询问。其余情况(包括刷新后新建、打开其它已有草稿、从新草稿切回原文章)行为不变。**已知局限**:从 A 切到一篇已保存标题恰好与 A 相同的已有草稿、未改标题就导入时,也会直接覆盖它的标题而不询问。回归用例见发版清单 R-A15「附加 2」。
@@ -415,7 +419,8 @@ v0.2.0 发布前按 `docs/qa/真机回归测试-v0.2.0加固批.md` 做全量真
 - 「写入 X 文章」、预检、连接文件夹等为 **mock 时序演示**（`lib/workspace/importService.ts`、`lib/bridge/useConnection.ts` 等），真实注入引擎待 M1 接入。
 - 设计稿「演示专用」内容（模拟 X 编辑页、setTimeout 时序）未照搬进产品。
 
-[Unreleased]: https://github.com/jiangding01/x-md-importer/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/jiangding01/x-md-importer/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/jiangding01/x-md-importer/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/jiangding01/x-md-importer/compare/v0.4.0...v0.5.1
 [0.5.0]: https://github.com/jiangding01/x-md-importer/compare/v0.4.0...v0.5.1
 [0.4.0]: https://github.com/jiangding01/x-md-importer/compare/v0.3.0...v0.4.0
