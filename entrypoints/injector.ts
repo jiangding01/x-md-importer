@@ -25,6 +25,7 @@ import {
   observeUserEdit,
   type TitleTrack,
 } from '@/lib/bridge/ghostTitle';
+import { classifyRelocateFailure, relocateFailDetail, type RelocateFailScene } from '@/lib/bridge/relocateDiag';
 import { isSampleResidue, SAMPLE_CHAR, SAMPLE_RESIDUE_SUFFIX } from '@/lib/bridge/sampleResidue';
 import {
   createSaveTracker,
@@ -1441,19 +1442,102 @@ export default defineUnlistedScript(() => {
     // 无新 MEDIA 块,或有块但未确认(无 mediaId 且稳定性未达标)→ 未确认成功,交调用方降级。
     if (!media || !media.confirmed) return { ok: false, reason: 'upload-timeout', pendingKey: media?.key };
 
+    const confirmedAt = Date.now();
+    const via = media.via ?? 'ready';
+    // MEDIA 已确认后的失败一律归「归位失败」:图大概率已进 X 媒体库,只是没落进正文——
+    // 与「超时」的排查方向完全不同(不该去查网络/重试,而该看正文结构)。失败时附现场诊断(见 relocateDiag)。
+    const relocateFailed = (n: FiberStateNode | null): UploadOutcome => ({
+      ok: false,
+      reason: 'upload-relocate-failed',
+      detail: diagnoseRelocateFailure(n, marker, media.key, before, via, Date.now() - confirmedAt),
+    });
+
     await delay(120);
     if (writeBlocked()) return { ok: false, switched: true };
     node = findDraftStateNode();
-    // MEDIA 已确认后的失败一律归「归位失败」:图大概率已进 X 媒体库,只是没落进正文——
-    // 与「超时」的排查方向完全不同(不该去查网络/重试,而该看正文结构)。
-    if (!node) return { ok: false, reason: 'upload-relocate-failed' };
+    if (!node) return relocateFailed(null);
     // 归位:优先精确顶替 marker 位置;失败则走 §3.3 fallbackIndex 兜底;仍失败(MEDIA 块丢失)才算失败。
-    if (await relocateMediaToMarker(node, marker, media.key)) return placedOutcome(media.via ?? 'ready', media.key);
+    if (await relocateMediaToMarker(node, marker, media.key)) return placedOutcome(via, media.key);
     // 归位被闸门拦截(已切文章)≠ marker 丢失:不得走 fallbackIndex 把「MEDIA 块存在」当成功。
     if (writeBlocked()) return { ok: false, switched: true };
     node = findDraftStateNode();
     if (node && relocateMediaByFallbackIndex(node, media.key)) return placedOutcome('fallback-index', media.key);
-    return { ok: false, reason: 'upload-relocate-failed' };
+    return relocateFailed(node);
+  };
+
+  /**
+   * 归位失败的现场诊断(真机 2026-11-30 图 8 归位失败、控制台未留存):读编辑器现场 → 归类(relocateDiag)
+   * → 控制台告警(含块结构摘要,不含正文)→ 返回给报告失败明细的简短诊断串。纯只读,异常时返回 `diag: error`。
+   */
+  const diagnoseRelocateFailure = (
+    node: FiberStateNode | null,
+    marker: string,
+    targetKey: string,
+    before: Set<string>,
+    via: ReleaseVia,
+    msSinceConfirm: number,
+  ): string => {
+    try {
+      // 此前超时、仍在等追回的图:它们晚到 / 换块的新 MEDIA 块也会算进 otherNewMedia,单列出来以免误读成本张图换块。
+      const late = pendingLate.map((e) => `#${e.imageIndex}:${e.pendingKey === null ? 'no-key' : 'key'}`);
+      if (!node) {
+        const scene: RelocateFailScene = {
+          editorFound: false,
+          markerPresent: false,
+          targetPresent: false,
+          otherNewMedia: 0,
+          via,
+          pendingLate: pendingLate.length,
+        };
+        console.warn('[MarkFlow] 图片归位失败(诊断)', { kind: classifyRelocateFailure(scene), via, msSinceConfirm, late });
+        return relocateFailDetail(scene);
+      }
+      const es = readEditorState(node);
+      const content = es.getCurrentContent();
+      const blockMap = content.getBlockMap();
+      // 上传前不存在、现在存在的其他 MEDIA 块:记下所在序号与是否已有 mediaId(换块时新块会出现在这里)。
+      const newMedia: string[] = [];
+      let index = 0;
+      blockMap.forEach((block, key) => {
+        if (key !== targetKey && !before.has(key) && block.getType() === 'atomic') {
+          const ek = block.getEntityAt(0);
+          try {
+            if (ek && content.getEntity(ek).getType() === 'MEDIA') {
+              newMedia.push(`${index}:${mediaIdOfBlock(content, block) ? 'id' : 'no-id'}`);
+            }
+          } catch {
+            /* entity 读取失败忽略 */
+          }
+        }
+        index += 1;
+      });
+      const scene: RelocateFailScene = {
+        editorFound: true,
+        markerPresent: findMarkerBlock(content, marker) !== null,
+        targetPresent: blockMap.has(targetKey),
+        otherNewMedia: newMedia.length,
+        via,
+        pendingLate: pendingLate.length,
+      };
+      // 待追回图的 pendingKey 此刻是否还在:不在说明那张图的块也被换掉了,多出的新块更可能属于它。
+      const lateKeysPresent = pendingLate.map((e) => (e.pendingKey === null ? null : blockMap.has(e.pendingKey)));
+      const diag = editorDiag(es, null);
+      console.warn('[MarkFlow] 图片归位失败(诊断)', {
+        kind: classifyRelocateFailure(scene),
+        ...scene,
+        newMedia,
+        late,
+        lateKeysPresent,
+        msSinceConfirm,
+        lastChangeType: diag.lastChangeType,
+        undoDepth: diag.undoDepth,
+        structure: summarizeContent(content),
+      });
+      return relocateFailDetail(scene);
+    } catch (err) {
+      console.warn('[MarkFlow] 图片归位失败诊断读取异常', err);
+      return 'diag: error';
+    }
   };
 
   /** 组装 uploadOneImage 的成功结果:顺带读出该 MEDIA 块当前的 mediaId(读不到为 null)。 */
