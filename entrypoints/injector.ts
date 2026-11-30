@@ -17,6 +17,14 @@ import {
 } from '@/lib/bridge/protocol';
 import { ARTICLE_ROUTE_PREFIX, articleIdFromPathname, isArticleSwitched } from '@/lib/bridge/articleGuard';
 import { findEditorElement } from '@/lib/bridge/editorLocator';
+import {
+  INITIAL_TITLE_TRACK,
+  isGhostTitle,
+  observePath,
+  observeTitle,
+  observeUserEdit,
+  type TitleTrack,
+} from '@/lib/bridge/ghostTitle';
 import { isSampleResidue, SAMPLE_CHAR, SAMPLE_RESIDUE_SUFFIX } from '@/lib/bridge/sampleResidue';
 import {
   createSaveTracker,
@@ -2896,9 +2904,6 @@ export default defineUnlistedScript(() => {
    * 位于页面上部(rect.top 较小)+3;宽 > 240 +2。返回 0 表示明显不是标题框。
    */
   const scoreTitleField = (el: HTMLElement): number => {
-    const rect = el.getBoundingClientRect();
-    // 不可见元素(零尺寸)直接淘汰。
-    if (rect.width <= 0 || rect.height <= 0) return 0;
     const hints = [
       el.getAttribute('aria-label'),
       el.getAttribute('placeholder'),
@@ -2911,6 +2916,10 @@ export default defineUnlistedScript(() => {
     // 「页面上部 + 够宽」的几何分被误选为标题框,setTitle 的 overwrite 会全选替换、
     // 把刚写入的正文清空成一行标题(数据破坏)。找不到带关键词的框宁可不设标题也不误伤正文。
     if (!/title|标题/.test(hints)) return 0;
+    // 关键词门槛放在读尺寸之前:正文等无关元素不触发布局计算(残留标题跟踪的 input 监听每次按键都会调用)。
+    const rect = el.getBoundingClientRect();
+    // 不可见元素(零尺寸)直接淘汰。
+    if (rect.width <= 0 || rect.height <= 0) return 0;
     let score = 10;
     if (rect.top < 240) score += 3;
     if (rect.width > 240) score += 2;
@@ -2941,6 +2950,71 @@ export default defineUnlistedScript(() => {
     if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) return el.value;
     return el.textContent ?? '';
   };
+
+  // -------------------------------------------------------------------------
+  // 残留标题跟踪:在改过标题的文章里不刷新就点「新建」,X 会把旧标题带进新草稿却不保存。
+  // 判定规则在 lib/bridge/ghostTitle(纯函数);这里只做接线——文章编辑页轮询标题框 +
+  // 用户真实输入实时记录。injector 随页面加载注入并常驻,与 X 的页面内存同生命周期:
+  // 残留只存在于本次页面加载期间,刷新后两者一起清空。
+  // -------------------------------------------------------------------------
+
+  const TITLE_TRACK_POLL_MS = 500;
+  let titleTrack: TitleTrack = INITIAL_TITLE_TRACK;
+  let cachedTitleField: TitleFieldLike | null = null;
+  /** setTitle 写入期间置真:execCommand 产生的 input 事件 isTrusted 也为真,不能算成用户手动修改。 */
+  let titleWriteInProgress = false;
+  let titleTrackWarned = false;
+
+  /** 取标题框:缓存仍在文档里且仍像标题框就复用,否则重新打分定位(免得每次轮询都定位正文编辑器)。 */
+  const currentTitleField = (): TitleFieldLike | null => {
+    if (cachedTitleField?.isConnected && scoreTitleField(cachedTitleField) > 0) return cachedTitleField;
+    cachedTitleField = findTitleField();
+    return cachedTitleField;
+  };
+
+  /** 跟踪失败只影响残留判定(退回原有的询问 / 保留行为),只告警一次,不打扰页面。 */
+  const warnTitleTrack = (err: unknown) => {
+    if (titleTrackWarned) return;
+    titleTrackWarned = true;
+    console.warn('[MarkFlow] 标题跟踪异常(残留标题判定将不生效)', err);
+  };
+
+  const sampleTitle = () => {
+    try {
+      const path = location.pathname;
+      titleTrack = observePath(titleTrack, path);
+      // 只在文章编辑页读标题框;其它页面只比较一次地址字符串。
+      if (articleIdFromPathname(path) === null) return;
+      const field = currentTitleField();
+      if (field) titleTrack = observeTitle(titleTrack, path, readTitleValue(field));
+    } catch (err) {
+      warnTitleTrack(err);
+    }
+  };
+
+  document.addEventListener(
+    'input',
+    (e) => {
+      // 只认真实的用户输入:插件 setTitle 派发的合成事件 isTrusted 为假,写入期间的 execCommand 由标志排除。
+      if (!e.isTrusted || titleWriteInProgress) return;
+      const target = e.target;
+      if (!(target instanceof HTMLElement)) return;
+      try {
+        if (articleIdFromPathname(location.pathname) === null) return;
+        // 先用关键词门槛廉价排除(正文编辑器等打 0 分,每次按键不必定位标题框);
+        // 再只认打分最高的那个标题框(与 setTitle 同口径):页面其它带 title 字样的输入框(弹窗等)不算。
+        if (scoreTitleField(target) <= 0 || target !== currentTitleField()) return;
+        titleTrack = observeUserEdit(titleTrack, location.pathname, readTitleValue(target));
+      } catch (err) {
+        warnTitleTrack(err);
+      }
+    },
+    true,
+  );
+
+  // 入口的跨实例单例守卫(B2-4)保证每个页面只有一份 injector,轮询不会叠加。
+  setInterval(sampleTitle, TITLE_TRACK_POLL_MS);
+  sampleTitle();
 
   /**
    * 设置标题(仅 UI 通道):打分定位输入框 → 冲突策略判断 → 原生 setter 写入并派发事件。
@@ -2998,44 +3072,63 @@ export default defineUnlistedScript(() => {
         }
         return { ok: true, applied: true };
       }
+      // 残留标题(见 lib/bridge/ghostTitle):标题框里是 X 从上一篇带来、从未保存的旧标题,
+      // 不存在可保留的原标题 → 按无标题处理,keep / ask(以 keep 探测)都直接写入,不弹冲突询问。
+      const ghost =
+        conflict === 'keep' &&
+        existing.trim().length > 0 &&
+        isGhostTitle(titleTrack, location.pathname, existing);
+      if (ghost) console.info('[MarkFlow] 标题框是 X 从上一篇带来的残留标题(未保存),按无标题处理');
       // keep 策略:已有非空标题则跳过,不视为错误。
-      if (existing.trim().length > 0 && conflict === 'keep') {
+      if (existing.trim().length > 0 && conflict === 'keep' && !ghost) {
         return { ok: true, applied: false };
       }
 
-      if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) {
-        // 原生 value setter 绕过 React 受控组件(直接赋 .value 不会触发 React 的 change 追踪)。
-        const proto =
-          field instanceof HTMLInputElement
-            ? HTMLInputElement.prototype
-            : HTMLTextAreaElement.prototype;
-        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-        if (setter) setter.call(field, title);
-        else field.value = title;
-        field.dispatchEvent(new Event('input', { bubbles: true }));
-        field.dispatchEvent(new Event('change', { bubbles: true }));
-      } else {
-        // contenteditable:focus + 全选 + execCommand insertText 覆盖。
-        // 关键:只有**成功全选**后才用 insertText——无选区时 insertText 会在光标处
-        // 追加而非替换,得到「旧标题+新标题」;故无选区/失败一律走 textContent 覆盖。
-        field.focus();
-        const selection = window.getSelection();
-        let replaced = false;
-        if (selection) {
-          const range = document.createRange();
-          range.selectNodeContents(field);
-          selection.removeAllRanges();
-          selection.addRange(range);
-          replaced = document.execCommand('insertText', false, title);
-        }
-        if (!replaced) {
-          field.textContent = title;
-          field.dispatchEvent(new Event('input', { bubbles: true }));
-        }
+      titleWriteInProgress = true;
+      try {
+        writeTitleField(field, title);
+      } finally {
+        titleWriteInProgress = false;
       }
+      cachedTitleField = field;
+      titleTrack = observeTitle(titleTrack, location.pathname, title);
       return { ok: true, applied: true };
     } catch (err) {
       return { ok: false, error: String(err) };
+    }
+  };
+
+  /** 把标题写进标题框:input/textarea 走原生 setter + 事件,contenteditable 走全选 + insertText。 */
+  const writeTitleField = (field: TitleFieldLike, title: string): void => {
+    if (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) {
+      // 原生 value setter 绕过 React 受控组件(直接赋 .value 不会触发 React 的 change 追踪)。
+      const proto =
+        field instanceof HTMLInputElement
+          ? HTMLInputElement.prototype
+          : HTMLTextAreaElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(field, title);
+      else field.value = title;
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.dispatchEvent(new Event('change', { bubbles: true }));
+      return;
+    }
+    // contenteditable:focus + 全选 + execCommand insertText 覆盖。
+    // 关键:只有**成功全选**后才用 insertText——无选区时 insertText 会在光标处
+    // 追加而非替换,得到「旧标题+新标题」;故无选区/失败一律走 textContent 覆盖。
+    field.focus();
+    const selection = window.getSelection();
+    let replaced = false;
+    if (selection) {
+      const range = document.createRange();
+      range.selectNodeContents(field);
+      selection.removeAllRanges();
+      selection.addRange(range);
+      replaced = document.execCommand('insertText', false, title);
+    }
+    if (!replaced) {
+      field.textContent = title;
+      field.dispatchEvent(new Event('input', { bubbles: true }));
     }
   };
 
