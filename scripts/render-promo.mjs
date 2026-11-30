@@ -1,5 +1,6 @@
 // 导出 Chrome 应用商店素材（PNG，不带透明通道）：
 //   - 小宣传图 440×280：docs/store/promo/small-tile.html → small-tile.png（全语言共用，只做英文）
+//   - 大宣传图 1400×560：docs/store/promo/marquee.html → marquee.png（全语言共用，只做英文）
 //   - 截图 1280×800：docs/store/screenshots/screenshot.html + src/<图名>-<lang>.png → <序号>-<图名>-<lang>.png
 //     只导出 src/ 里界面截图齐全的组合
 // 用法：PLAYWRIGHT_MODULE=/path/to/node_modules/playwright-core/index.mjs node scripts/render-promo.mjs
@@ -47,6 +48,12 @@ await render(browser, {
   width: 440,
   height: 280,
   jobs: [{ query: '', out: `${store}promo/small-tile.png` }],
+});
+await render(browser, {
+  html: `${store}promo/marquee.html`,
+  width: 1400,
+  height: 560,
+  jobs: [{ query: '', out: `${store}promo/marquee.png` }],
 });
 await render(browser, {
   html: `${store}screenshots/screenshot.html`,
