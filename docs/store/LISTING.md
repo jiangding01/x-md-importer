@@ -218,15 +218,16 @@ No account, API key or server is needed by the extension itself.
 | 商店图标 | 128×128 PNG                 | 已有 `public/icon-128.png`                                                                                                                                                               |
 | 截图     | 1280×800 或 640×400，1–5 张 | `docs/store/screenshots/{1..5}-*-{en,zh}.png`，按序号顺序上传：「以当地语言显示的屏幕截图」中英文列表各传对应语言的 5 张；「全球通用的屏幕截图」是必填项，传英文 5 张                  |
 | 小宣传图 | 440×280                     | 全语言共用，不能按语言分别上传，只做英文版 `docs/store/promo/small-tile.png`                                                                                                             |
-| 大宣传图 | 1400×560                    | 可选，不做                                                                                                                                                                               |
+| 大宣传图 | 1400×560                    | 可选。全语言共用，只做英文版 `docs/store/promo/marquee.png`：左侧文案与小宣传图一致，右侧是能力映射和导入报告两张英文侧边栏截图                                                         |
 
-小宣传图和截图都用 HTML 排版后导出 PNG（不带透明通道，符合商店要求），运行 `node scripts/render-promo.mjs` 一次导出全部。为了不给项目加依赖，脚本用的 Playwright 不在本仓库里，需要指向一份已安装的 `playwright-core`（或 `@playwright/test`）：
+宣传图和截图都用 HTML 排版后导出 PNG（不带透明通道，符合商店要求），运行 `node scripts/render-promo.mjs` 一次导出全部。为了不给项目加依赖，脚本用的 Playwright 不在本仓库里，需要指向一份已安装的 `playwright-core`（或 `@playwright/test`）：
 
 ```bash
 PLAYWRIGHT_MODULE=/path/to/node_modules/playwright-core/index.mjs node scripts/render-promo.mjs
 ```
 
 - 小宣传图：`docs/store/promo/small-tile.html`
+- 大宣传图：`docs/store/promo/marquee.html`，右侧截图直接引用 `screenshots/src/map-en.png`、`report-en.png`，重拍这两张后重新导出即可同步（这两张也用在截图 2、4 里，一次导出会一起更新）
 - 截图：`docs/store/screenshots/screenshot.html` 负责左侧标题和说明（文案写在文件里），右侧放 `src/<图名>-<lang>.png` 界面截图；图名为 `write`、`map`、`import`、`report`、`themes`。界面改版后重拍对应截图，替换 `src/` 里的文件再导出
 - 侧边栏界面截图的采集方式见 [docs/qa/README.md](../qa/README.md)「采集口径」；`import` 一张是真实 X 文章编辑页加侧边栏，在作者自己的账号下截取
 
