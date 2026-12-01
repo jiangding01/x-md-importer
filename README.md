@@ -1,6 +1,6 @@
 # MarkFlow · X 文章 Markdown 导入器
 
-<!-- 商店链接待上架后补 -->
+**[从 Chrome 应用商店安装](https://chromewebstore.google.com/detail/markflow-%E2%80%94-markdown-to-x/flnopgiijlphfpjpphcgnlnacnmgodoa)**
 
 > 把 Markdown 一键导入 **X（Twitter）Articles 长文编辑器**，全格式自动排版——标题、粗体 / 斜体 / 删除线、链接、列表、引用、**原生代码块、原生表格、原生 LaTeX 块、图片、封面、分割线、推文嵌入**。不使用官方付费 API，纯浏览器层完成；本地优先，无遥测，不向开发者服务器发送任何数据，**永不自动发布**。
 
@@ -90,6 +90,8 @@ Chrome 扩展（Manifest V3，Chrome ≥ 116）· WXT + React 18 + TypeScript ·
 > **状态（v0.5.2）**：核心链路已全线打通并真机验证——正文（含代码块 / 表格 / LaTeX 公式 / 图片 / 封面 / 推文 / 分割线）真实写入 X 编辑器，本地图按需授权、图片压缩、探针自动重探、标题冲突询问均已落地。v0.5.1 合并发布上线前多轮全面审查的修复（写入目标钉死、图片阶段等待提交、导入后被 X 旧快照覆盖时自愈、解析正确性、多窗口同步、权限最小化与 manifest 国际化），并通过 45 条真机回归；v0.5.2 修复新建草稿带出上一篇残留标题时误弹标题冲突询问，作为首次上架 Chrome 应用商店的版本。演进细节见 [CHANGELOG.md](./CHANGELOG.md)，进度与规划见 [HANDOFF.md](./HANDOFF.md)。
 
 ## 快速开始
+
+只想使用：直接从 [Chrome 应用商店](https://chromewebstore.google.com/detail/markflow-%E2%80%94-markdown-to-x/flnopgiijlphfpjpphcgnlnacnmgodoa) 安装即可。以下为本地开发与构建。
 
 前置：Node ≥ 22.13（与 CI 一致）、pnpm（版本见 `package.json` 的 `packageManager`）、Google Chrome ≥ 116。
 
