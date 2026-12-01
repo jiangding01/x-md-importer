@@ -1,6 +1,6 @@
 # MarkFlow · X 文章 Markdown 导入器
 
-**[从 Chrome 应用商店安装](https://chromewebstore.google.com/detail/markflow-%E2%80%94-markdown-to-x/flnopgiijlphfpjpphcgnlnacnmgodoa)**
+**[从 Chrome 应用商店安装](https://chromewebstore.google.com/detail/flnopgiijlphfpjpphcgnlnacnmgodoa)**
 
 > 把 Markdown 一键导入 **X（Twitter）Articles 长文编辑器**，全格式自动排版——标题、粗体 / 斜体 / 删除线、链接、列表、引用、**原生代码块、原生表格、原生 LaTeX 块、图片、封面、分割线、推文嵌入**。不使用官方付费 API，纯浏览器层完成；本地优先，无遥测，不向开发者服务器发送任何数据，**永不自动发布**。
 
@@ -91,7 +91,7 @@ Chrome 扩展（Manifest V3，Chrome ≥ 116）· WXT + React 18 + TypeScript ·
 
 ## 快速开始
 
-只想使用：直接从 [Chrome 应用商店](https://chromewebstore.google.com/detail/markflow-%E2%80%94-markdown-to-x/flnopgiijlphfpjpphcgnlnacnmgodoa) 安装即可。以下为本地开发与构建。
+只想使用：直接从 [Chrome 应用商店](https://chromewebstore.google.com/detail/flnopgiijlphfpjpphcgnlnacnmgodoa) 安装即可。以下为本地开发与构建。
 
 前置：Node ≥ 22.13（与 CI 一致）、pnpm（版本见 `package.json` 的 `packageManager`）、Google Chrome ≥ 116。
 
