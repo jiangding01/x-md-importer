@@ -7,7 +7,9 @@
 
 ## [Unreleased]
 
-> 2026-12-23 图片丢失与 Cmd+Z 修复,方案与真机记录见 `docs/review/修复方案-2026-12-23-图片丢失与撤销.md`。单测 957 → **1040**。
+## [0.5.3] - 2026-12-23
+
+> 补丁版本,修复多图导入丢图与 Cmd+Z 撤掉整篇正文。方案与真机记录见 `docs/review/修复方案-2026-12-23-图片丢失与撤销.md`,真机按发版清单 §8 的 R-D1–R-D3 验证。单测 949 → **1040**。原计划在本版补上的「守护结果通知侧边栏」顺延到 0.5.4。
 
 ### 修复
 
@@ -25,8 +27,7 @@
 ### 改进
 
 - **上传失败的图片附带「换回」次数**:失败明细末尾的诊断增加 `reverts=2 healed=2` 这样的计数,表示导入期间编辑器被换回和写回成功的次数。
-
-- **图片「已上传但归位失败」时附现场诊断(2026-11-30 真机遇到一次,原因未明)**:导入一篇 8 图文章时,最后一张报「已上传但归位失败」——插件已认定 X 收到了图片(图大概率已进 X 媒体库),但把它挪回占位处时,这个图片块已不在编辑器里;当时没留控制台日志,无法判断是 X 换了图片块(放行时块还没有 mediaId,之后被新块替换)还是 X 把正文回退到了更早的快照。现在出现这种失败时,导入报告的失败明细后面会附一段诊断,如 `diag: media-swapped · via=pending-stable · marker=yes · newMedia=1 · late=0`:`media-swapped` 表示图片块不见了、但多出了别的新图片块(换块),`media-lost` 表示没有新块(回退或被删),`no-editor` 表示找不到编辑器;`via` 是放行方式,`marker` 是占位标记是否还在,`newMedia` 是多出的新图片块数量,`late` 是此前超时、还在等追回的图片数(不为 0 时,多出的新块可能属于那些图,`media-swapped` 不一定是本张图换块)。诊断读取出错时显示 `diag: error`。控制台同时打一条「图片归位失败(诊断)」告警,附块结构摘要(只记序号、块类型与占位标记,不含正文)。只加诊断,不改导入行为;下次复现后据此定修法。
+- **图片「已上传但归位失败」时附现场诊断(2026-11-30 真机遇到一次,原因已查明,见上面「修复」第一条)**:导入一篇 8 图文章时,最后一张报「已上传但归位失败」——插件已认定 X 收到了图片(图大概率已进 X 媒体库),但把它挪回占位处时,这个图片块已不在编辑器里;当时没留控制台日志,无法判断是 X 换了图片块(放行时块还没有 mediaId,之后被新块替换)还是 X 把正文回退到了更早的快照。现在出现这种失败时,导入报告的失败明细后面会附一段诊断,如 `diag: media-swapped · via=pending-stable · marker=yes · newMedia=1 · late=0`:`media-swapped` 表示图片块不见了、但多出了别的新图片块(换块),`media-lost` 表示没有新块(回退或被删),`no-editor` 表示找不到编辑器;`via` 是放行方式,`marker` 是占位标记是否还在,`newMedia` 是多出的新图片块数量,`late` 是此前超时、还在等追回的图片数(不为 0 时,多出的新块可能属于那些图,`media-swapped` 不一定是本张图换块)。诊断读取出错时显示 `diag: error`。控制台同时打一条「图片归位失败(诊断)」告警,附块结构摘要(只记序号、块类型与占位标记,不含正文)。只加诊断,不改导入行为。
 
 ## [0.5.2] - 2026-11-30
 
@@ -440,7 +441,8 @@ v0.2.0 发布前按 `docs/qa/真机回归测试-v0.2.0加固批.md` 做全量真
 - 「写入 X 文章」、预检、连接文件夹等为 **mock 时序演示**（`lib/workspace/importService.ts`、`lib/bridge/useConnection.ts` 等），真实注入引擎待 M1 接入。
 - 设计稿「演示专用」内容（模拟 X 编辑页、setTimeout 时序）未照搬进产品。
 
-[Unreleased]: https://github.com/jiangding01/x-md-importer/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/jiangding01/x-md-importer/compare/v0.5.3...HEAD
+[0.5.3]: https://github.com/jiangding01/x-md-importer/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/jiangding01/x-md-importer/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/jiangding01/x-md-importer/compare/v0.4.0...v0.5.1
 [0.5.0]: https://github.com/jiangding01/x-md-importer/compare/v0.4.0...v0.5.1
