@@ -28,6 +28,12 @@ import {
 import { classifyRelocateFailure, relocateFailDetail, type RelocateFailScene } from '@/lib/bridge/relocateDiag';
 import { isSampleResidue, SAMPLE_CHAR, SAMPLE_RESIDUE_SUFFIX } from '@/lib/bridge/sampleResidue';
 import {
+  compactImportHistory,
+  compactSkipReason,
+  isBlankBefore,
+  isHistoryCompacted,
+} from '@/lib/bridge/undoHistory';
+import {
   createSaveTracker,
   isContentSaveUrl,
   QUIESCE_CAP_MS,
@@ -203,7 +209,7 @@ interface DraftEditorState {
   getCurrentContent(): DraftContentState;
   /** 最近一次变更类型(EditorState.undo/redo 会置为 'undo'/'redo';导入后守护据此让位,先 typeof 守卫)。 */
   getLastChangeType?(): string | null;
-  /** 撤销 / 重做栈(Immutable.Stack<ContentState>;撤销诊断与回退名单预置读取,一律可选)。 */
+  /** 撤销 / 重做栈(Immutable.Stack<ContentState>;撤销诊断、回退名单预置与撤销收拢读取,一律可选)。 */
   getUndoStack?(): DraftStack;
   getRedoStack?(): DraftStack;
   /** 是否在输入法组合中(只用来取组合判定的初值,先 typeof 守卫;此后只看真实事件)。 */
@@ -483,7 +489,7 @@ export default defineUnlistedScript(() => {
 
   /**
    * 停止监视(永久):清定时器,之后一律按真实状态走现有核对。warning 非空时告警。
-   * 输入法监听不在这里摘:它跟随导入(或接手的守护)结束,任何退出路径只在那里摘一次。
+   * 输入法监听不在这里摘:监视中途放弃后,撤销收拢仍要知道用户是否在组合输入(见 compactHistory)。
    */
   const stopRevertWatch = (warning?: string): void => {
     const s = revertSession;
@@ -2495,6 +2501,59 @@ export default defineUnlistedScript(() => {
     return out;
   };
 
+  /** 收拢落盘的等待上限(每次尝试)。 */
+  const COMPACT_WAIT_MS = 1_500;
+
+  /**
+   * 把本次导入在撤销栈里收成一步(构造与理由见 lib/bridge/undoHistory)。只在 runImport 成功路径的最后调用:
+   * 审计之后(其写入一并收进去)、守护启动之前。每次尝试都重读状态、重判跳过条件;未落盘重试一次。
+   * 任何失败只告警,不影响导入结果;不走 settle,免得把超时记进导入报告。
+   */
+  const compactHistory = async (opts: {
+    before: DraftEditorState;
+    /** 本次导入的非图片块 key。 */
+    textKeys: string[];
+    userUndid: () => boolean;
+    composing: () => boolean;
+  }): Promise<void> => {
+    try {
+      const wasEmpty = isBlankBefore(opts.before, isSampleResidue);
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        while (isReverted()) await ensureConsistent();
+        if (writeBlocked()) return;
+        const node = findDraftStateNode();
+        if (!node) break;
+        const current = readForWrite(node);
+        const blockMap = current.getCurrentContent().getBlockMap();
+        const skip = compactSkipReason(current, {
+          userUndid: opts.userUndid(),
+          composing: opts.composing(),
+          importGone: opts.textKeys.length > 0 && !opts.textKeys.some((k) => blockMap.has(k)),
+        });
+        if (skip) {
+          console.warn('[MarkFlow] 跳过撤销历史收拢', { reason: skip });
+          return;
+        }
+        const next = compactImportHistory({ current, before: opts.before, wasEmpty });
+        if (!next) {
+          console.warn('[MarkFlow] 页面编辑器缺少所需方法,未收拢撤销历史');
+          return;
+        }
+        if (!commitEditorState(node, next)) return; // 已切文章:runImport 随后如实返回
+        const deadline = Date.now() + COMPACT_WAIT_MS;
+        for (;;) {
+          const landed = findDraftStateNode();
+          if (landed && isHistoryCompacted(readEditorState(landed), next)) return;
+          if (Date.now() >= deadline) break;
+          await delay(50);
+        }
+      }
+      console.warn('[MarkFlow] 撤销历史收拢未落盘,Cmd+Z 仍可能撤掉整次导入');
+    } catch (err) {
+      console.warn('[MarkFlow] 撤销历史收拢异常', err);
+    }
+  };
+
   /**
    * 派发**完整鼠标事件序列**(pointer/mouse down→up→click)。裸 `.click()` 对某些 React
    * 组件(处理器挂在 pointerdown/mousedown、或依赖真实事件序列)偶发不触发——X 裁剪弹窗的
@@ -2764,10 +2823,11 @@ export default defineUnlistedScript(() => {
       const emptyBlockData = sampleBlock.getData().clear();
 
       // append 语义:现有内容为空(所有块 text 均为空)时等价 replace。
-      let contentEmpty = true;
+      let currentText = '';
       blockMap.forEach((b) => {
-        if (b.getText().length > 0) contentEmpty = false;
+        currentText += b.getText();
       });
+      const contentEmpty = currentText === '';
       const effectiveMode: ImportMode = forcedReplace || contentEmpty ? 'replace' : mode;
       if (import.meta.env.DEV) console.info('[MarkFlow] 写入模式', { effectiveMode, forcedReplace, contentEmpty });
 
@@ -3302,6 +3362,18 @@ export default defineUnlistedScript(() => {
           }
         }
       }
+
+      // --- 撤销历史收拢:最后一次写入,此后只剩守护的修补 ---
+      stage = 'compact-history';
+      await compactHistory({
+        // 空稿取样用取样之前的状态(取样字符不算用户内容);但等取样期间正文才载入、或用户打了字时,那些内容
+        // 只在取样之后的状态里,必须以它为准,否则收拢后再也撤不回来。
+        before: forcedReplace && !isSampleResidue(currentText) ? editorState : originalState,
+        textKeys: built.filter((_, i) => blocks[i]?.kind !== 'image').map(([k]) => k),
+        userUndid: () => revertWatch?.stats().userHistory === true,
+        composing: () => composition?.gate.active(performance.now()) === true,
+      });
+      if (articleSwitched()) return { ok: false, error: ARTICLE_SWITCHED_ERROR, committed };
 
       // 回退统计随失败明细落盘:区分「没发生过回退却丢图」与「写回没救回来」。
       if (revertWatch) {

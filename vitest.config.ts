@@ -10,8 +10,8 @@ import { defineConfig } from 'vitest/config';
  *   tsconfig paths 提供),Vitest 不读 tsconfig paths,必须在此显式映射。
  * - 不开 globals:测试文件显式 `import { describe, it, expect } from 'vitest'`——
  *   免去往 extends WXT 生成配置的 tsconfig 里塞 types 的漂移风险。
- * - injector.ts / content.ts **有意不在单测范围**:依赖页面 Draft.js fiber 环境,无诚实
- *   单测缝隙(硬 mock 是跑不到真实失败的空心绿灯),回归靠 docs/qa/ 真机用例。
+ * - injector.ts 的回退写回与撤销收拢由 lib/bridge/draftTestKit 的页面替身(真实 draft-js + 延迟渲染)端到端
+ *   覆盖;替身不模拟 X 的其余行为,这部分与 content.ts 仍靠 docs/qa/ 真机用例回归。
  */
 export default defineConfig({
   resolve: {

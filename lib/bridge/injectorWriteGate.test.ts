@@ -315,6 +315,28 @@ describe('injector 写入闸门(A11 结构回归)', () => {
     }
   });
 
+  it('撤销收拢:只经 commitEditorState 写入;只在成功路径调用一次,位于审计之后、启动守护之前', () => {
+    const body = functionSpan(CODE, 'compactHistory')!.body;
+    expect([...body.matchAll(/\bcommitEditorState\(/g)]).toHaveLength(1);
+    expect(body).toMatch(/\breadForWrite\(/);
+    // 等到一致 → 读取、构造、提交之间没有 await:不基于旧内容收拢
+    const wait = 'while (isReverted()) await ensureConsistent()';
+    expect(between(body, wait, 'commitEditorState(').slice(wait.length)).not.toMatch(/\bawait\b/);
+    expect(mustFind(body, 'compactSkipReason(')).toBeLessThan(mustFind(body, 'compactImportHistory('));
+
+    expect([...CODE.matchAll(/(?<![\w.])compactHistory\(/g)]).toHaveLength(1);
+    expect([...CODE.matchAll(/(?<![\w.])compactImportHistory\(/g)]).toHaveLength(1);
+    const run = functionSpan(CODE, 'runImport')!.body;
+    const callAt = mustFind(run, 'await compactHistory(');
+    for (const audit of ["'marker-residue'", "'orphan-media'", "'media-order-uncertain'"]) {
+      expect(callAt, audit).toBeGreaterThan(mustFind(run, audit));
+    }
+    const guardAt = mustFind(run, 'startMarkerGuard(');
+    expect(callAt).toBeLessThan(guardAt);
+    expect(run.slice(callAt, guardAt)).toMatch(/if \(articleSwitched\(\)\) return/); // 收拢期间切走过不报成功
+    expect(callAt).toBeLessThan(run.lastIndexOf('} catch (err) {'));
+  });
+
   it('runImport 入口挂上切文章闸门,finally 复位为一律禁止', () => {
     const span = functionSpan(CODE, 'runImport');
     expect(span).not.toBeNull();
