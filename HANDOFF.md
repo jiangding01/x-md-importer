@@ -8,7 +8,7 @@
 > - 更新时重点维护：`## 5 当前进度`、`## 9 待办与路线图`、`## 11 最近一次会话小结`，并在顶部更新「最后更新」。
 > - **工作流**：每批改动 **先 code review + 修复，再提交**；走 **feature 分支 → PR → 合并 main**，不直接推 main。
 
-**最后更新**:2026-12-01 · main · **v0.5.2 已上架 Chrome 应用商店**([商店页](https://chromewebstore.google.com/detail/flnopgiijlphfpjpphcgnlnacnmgodoa),对外统一用这个只含扩展 ID 的短链),`v0.5.2` tag 与 GitHub Release(含 zip)已发;README 已补商店链接(PR #66);介绍长文已在 X 发布并置顶。main 上另有未发版的归位失败诊断(PR #64,CHANGELOG `[Unreleased]`),单测 957。**接下来**:0.5.3(守护通知侧边栏,见 §9)。
+**最后更新**:2026-12-23 · 分支 `fix/x-revert-and-undo`(**PR 待合并**)· 修复多图导入丢图与 Cmd+Z 撤掉整篇,真机验证通过,单测 1040;线上仍是 **v0.5.2**([商店页](https://chromewebstore.google.com/detail/flnopgiijlphfpjpphcgnlnacnmgodoa),对外统一用这个只含扩展 ID 的短链)。main 上另有未发版的归位失败诊断(PR #64)。**接下来**:合并 PR → 随 0.5.3 发版(见 §9)。
 
 ---
 
@@ -26,7 +26,8 @@
   - ✅ **本地图按需授权**（分支 `feat/session-vault-folder`，真机验证）：两级文件夹 `active`（素材板「本篇图片文件夹」）+ `persistent`（设置默认），读取优先级 active > persistent > 降级；素材板就地连接/更换/清除本篇专用文件夹；浏览器重启权限回落后「一键恢复」复用存量 handle（`requestPermission`，免重选文件夹）。
   - ✅ **探针自动重探**（PR #10，真机验证）：监听标签页事件自动更新连接状态,免手动刷新;tab 定位改为跟随当前活动标签。
   - ✅ **设置面板诚实化**（PR #15/#16/#17，批次 A/B）：盘点发现近 2/3 开关「改了不生效」→ 删 14 个无意义/不可行项 + 置灰未接项;`obsidianImg`/`wikilink`/`scrollTop` 接真实实现;修 stale-closure（切开关不改 md 即时生效）+ 探针刷新后自动重探。
-- **本次刚做(2026-12-01)**:v0.5.2 上架 Chrome 应用商店;README 顶部与「快速开始」补商店链接(PR #66,短链形式);介绍长文《受够了在 X 上手动排版长文,我写了个 Markdown 导入插件》在 X 发布并置顶,首条自回复附商店与 GitHub 链接。此前 2026-11-30 还合入了归位失败现场诊断(PR #64,未发版)与商店 1400×560 大宣传图(PR #65)。详见 §11。
+- **本次刚做(2026-12-23)**:修复两个用户反馈的问题。① 多图导入丢图:X 自动保存后偶发换回旧内容,插件现在发现即写回(`lib/bridge/revertWatch.ts`);② Cmd+Z 撤掉整篇:导入后整理撤销记录(`lib/bridge/undoHistory.ts`)。真机上 X 换回 26 次全部写回。仓库另加 `.npmrc` 固定 npm 公开源、开发依赖 `draft-js@0.11.7`(仅单测用)。详见 §11。
+- **上一次(2026-12-01)**:v0.5.2 上架 Chrome 应用商店;README 顶部与「快速开始」补商店链接(PR #66,短链形式);介绍长文《受够了在 X 上手动排版长文,我写了个 Markdown 导入插件》在 X 发布并置顶,首条自回复附商店与 GitHub 链接。此前 2026-11-30 还合入了归位失败现场诊断(PR #64,未发版)与商店 1400×560 大宣传图(PR #65)。详见 §11。
 - **上一次(2026-11-30)**:① PR #61 Chrome 商店上架资料(`docs/store/LISTING.md`、截图、宣传图,`scripts/render-promo.mjs`);② PR #62 新建草稿带出上一篇残留标题时不再误弹「编辑器已有标题」(新增 `lib/bridge/ghostTitle.ts`,injector 轮询 + 输入监听;真机 R-A15「附加 2」①–⑥ 通过;单测 930 → 949);③ 0.5.2 定版(补丁版本,只含 PR #62,作为首次上架商店的版本)。0.5.1 已于 2026-11-16 打 tag 并发 GitHub Release、45 条真机回归完成,但未提交商店。详见 §11。
 - **上一次(2026-11-13,PR #50–#54 + 标题修复分支,标题修复已随 0.5.1 合入)**:从「导入后图片上方残留占位符」一路排查到根因——**X 会偶发把编辑器整体替换成更早的快照(正文 + 撤销历史一起),且常把图片先插在文末**;插件现在导入收尾先等 X 正文保存稳定,再逐张核对图片(错位归位、丢图补传、补不回如实报 `image-lost`),导入后 60 秒守护同步兜底,撤销时让位并打撤销诊断。顺带:底部操作栏按钮不折行、主按钮改名「导入到 X」、记录单删的二次确认看得见且防连点误删、解析器性能单测去偶发假红;在编辑页里新建草稿后导入标题不再丢(分支 `fix/title-stale-dom`)。真机回归 R-B20(回放旧快照 a–e)、R-A12 均通过。详见 §11。
 - **上一轮(2026-10-26 全面审查 + 三批修复)**:四路审查 → 31 项问题 + 9 条优化。第一批(`$$` 不吞正文、去标题按块、引用里的代码、草稿保存回声、报告记实际开关)与第二批(未闭合围栏 / HTML 注释 / frontmatter 转义 / 强调与链接、侧边栏状态与文案、隐私政策订正)并入 0.5.0;第三批进 0.5.1——解析边角(P6 / P11 / P12)、历史保存回声(H1)、草稿写失败退避重试(O7)、空稿不留 `x`(I2)、滚动到顶部滚对容器(I4)、ESLint 进 CI(C1)、一次解析共享(C2:写入 131 → 40 ms、按键 54 → 30 ms 且延后)、预览改为「写进 X 的样子」并去掉 react-markdown(C3:侧边栏 JS 450 → 294 KB)、设置 / 偏好共用同步 hook(C4)。单测 738 → 851。详见 §11。
@@ -98,6 +99,9 @@ lib/
   workspace/runRecord.ts / draftSync.ts / historySync.ts / importPlan.ts / errorText.ts  # 导入收尾、同步判定等纯函数
   storage/echoQueue.ts / syncedObject.ts  # 自写回声队列；设置 / 偏好共用的多窗口同步 hook（C4）
   bridge/editorLocator.ts / sampleResidue.ts  # 正文编辑器定位（injector 与 content 共用，I4）；空稿取样残留判定（I2）
+  bridge/revertWatch.ts         # 识别「编辑器被 X 换回旧内容」并决定写回什么（injector 用）
+  bridge/undoHistory.ts         # 导入完成后整理撤销记录，只保留本篇文章的历史（injector 用）
+  bridge/draftTestKit.ts        # 仅单测用：真 Draft.js + 延迟渲染的 X 页面替身
   theme/ i18n/ prefs/ settings/ storage/   # UI 基础设施（Phase A/B/C，稳定）
 docs/
   技术方案设计.md               # 事实基座
@@ -176,7 +180,11 @@ background（开侧栏）                          injector.ts（MAIN world，�
 - ✅ **标题残留修复**(分支 `fix/title-stale-dom`,真机验证,已随 0.5.1 合入):在编辑页里点「新建」时 X 把上一篇标题带进新草稿的标题框与 React 状态却不保存;`setTitle` 同标题时改为先清空再写回,让 X 真正保存。
 - ✅ **Chrome 商店上架资料**(PR #61,2026-11-16):`docs/store/LISTING.md`(商店文案与权限理由)、截图、宣传图(`scripts/render-promo.mjs` 渲染)。2026-11-30 补 1400×560 大宣传图(`docs/store/promo/marquee.html` → `marquee.png`,英文,右侧两张侧边栏截图)。
 - ✅ **新建草稿残留标题不再误弹「编辑器已有标题」**(PR #62,2026-11-30,进 0.5.2):X 自身行为——改过标题后不刷新点「新建」,旧标题被带进新草稿但不保存;新增 `lib/bridge/ghostTitle.ts`,injector 轮询 + 输入监听识别这种「幽灵标题」。真机 R-A15「附加 2」①–⑥ 通过。
-- 单测:738(10-23 复审修复)→ 818(10-26 第一、二批,并入 0.5.0)→ 851(第三批)→ 875(A11)→ 930(2026-11-13 会话)→ **949**(PR #62)。`pnpm lint` / `compile` / `test` / `build` 全绿(main `36734bb`)。
+- ✅ **多图丢图与 Cmd+Z 撤掉整篇**(2026-12-23,分支 `fix/x-revert-and-undo`,真机验证,未发版):
+  - **发现换回即写回**:导入期间和之后 60 秒,每 15ms 比对编辑器内容对象;换回以前出现过的对象且不是用户撤销 / 重做,就经唯一写回点 `healRevert` 写回最新内容。同一份旧内容最多 3 次。原有的稳定窗、逐张核对、补传、守护保留作兜底。
+  - **整理撤销记录**:空文章收成只剩「导入完成」;已有内容的文章保留「导入前」。只算本篇的历史。
+  - **切文章闩锁**:导入途中切走过即停止,切回来也不继续。
+- 单测:738(10-23 复审修复)→ 818(10-26 第一、二批,并入 0.5.0)→ 851(第三批)→ 875(A11)→ 930(2026-11-13 会话)→ 949(PR #62)→ 957(PR #64)→ **1040**(2026-12-23,分支 `fix/x-revert-and-undo`)。`pnpm lint` / `compile` / `test` / `build` 全绿。
 
 ---
 
@@ -223,7 +231,7 @@ pnpm build              # → .output/chrome-mv3
 
 - **真机验证注入功能**：必须在真实 Chrome + 登录 X + 打开文章编辑页（`x.com/compose/articles/edit/...`）。改了 content/injector 后 **务必刷新 X 页面**（扩展更新不会自动换掉已注入的旧 content script）。
 - **纯 UI 预览**（不装扩展、测不了注入）：静态服务器托管 `.output/chrome-mv3` 打开 `sidepanel.html`，窗口宽 ~404px；chrome.storage 不可用时自动回退 localStorage。
-- **开发**：`pnpm dev`（HMR）。**提交前自检**（与 CI 同序）：`pnpm compile`（tsc）→ `pnpm lint`（React hooks 规则）→ `pnpm test` → `pnpm build`。依赖安装用 `pnpm install --frozen-lockfile`，别重生成 lockfile。
+- **开发**：`pnpm dev`（HMR）。**提交前自检**（与 CI 同序）：`pnpm compile`（tsc）→ `pnpm lint`（React hooks 规则）→ `pnpm test` → `pnpm build`。依赖安装用 `pnpm install --frozen-lockfile`，别重生成 lockfile。仓库 `.npmrc` 固定 npm 公开源:用公司内部源安装会把 lockfile 的 sha512 校验值改写成 sha1。
 
 ---
 
@@ -280,8 +288,11 @@ pnpm build              # → .output/chrome-mv3
 - **引用内的围栏产出代码块**(P5,2026-10-26):引用分支先认围栏、按 CommonMark「容器结束即闭合」,并 `onFence` 上报区间;不要把引用改回逐行 `walkInline` 处理围栏行。
 - **本地图按文件名兜底遇同名多处不得静默挑一个**(B1):导入时只有 md 的 `File`、拿不到它在文件夹里的路径;`./`、`../` 开头多候选即 `ambiguous`,单段文件名取最浅者、并列也 `ambiguous`;解码遍优先(解码遍唯一即用、歧义即报歧义,不被原串遍覆盖,解码遍无候选才看原串遍);索引层按作用域顺序,第一个有候选的文件夹决定结果(歧义 / 唯一候选读失败都不再落到下一作用域);歧义与权限回落按作用域顺序归因(排在歧义作用域之前的作用域权限已回落 → 报 `local-permission-lapsed`,否则报歧义)。报告原因 `local-ambiguous`。
 - **X 会用旧快照覆盖正文,且常把图片插在文末**(2026-11-13 真机取证):导入收尾前后 X 偶发把编辑器整体替换成更早的快照(正文 + 撤销历史一起),之后还会在数百毫秒到数秒内再写回它内部记着的某份状态;X 插 MEDIA 的位置多为文末而非光标所在的占位块。所以:①「图在 + 占位在」必须**重新归位**,不能只删占位(否则图留文末、报告仍成功);② 收尾清扫不得删本次登记的占位(占位是丢图时唯一的位置锚点),交终核与残留审计收口;③ 「判丢失」之后原图可能回来,终核后按原身份(块 key / mediaId)复查并撤销记账。认图只信块 key 与 mediaId,邻接 / 唯一未认领仅作兜底。
+- **X 换回旧内容的规律与识别**(2026-12-23 真机取证):自动保存返回后约 1 秒,X 会把编辑器换回**以前出现过的同一个内容对象**,只在「传图并归位」时出现,只打字或只传图未触发。所以按对象身份识别。读编辑器分两种:`readEditorState` 读真实状态(判断是否落盘用),`readForWrite` 读可作为写入基底的状态(未落盘时用刚提交的那份);混用会把旧内容当成最新内容写回去。
+- **X 站内切换 / 新建文章不清撤销栈**:上一篇的内容仍在栈里。凡是读撤销栈判断「导入前有没有内容」都要先按 `ownHistory` 裁到本篇。
+- **改撤销栈必须同时管好 `selectionBefore`**:撤销后光标取自当前内容的 `selectionBefore`,指向上一步不存在的块时 X 会抛 `reading 'getText'`,撤销从此失效。X 自己也有这个问题(新起一段后输入法连续输入两次),与插件无关,别当成回归去修。
 - **导入后守护必须全程同步、每轮最多一次提交**:守护在 `runImport` 之外运行,靠每轮同步临时换 `writeBlocked` + `finally` 复位(结构测试锁住);同步内核 `relocateMediaToMarkerOnce` / `replaceMarkerWithTextOnce` 供它使用,不得在守护里 `await` 或调用异步版本。检测到撤销 / 重做立即让位。
-- **用回放旧快照做真机自愈测试**:在 X 页面经 React fiber 存下 `props.editorState`,用 `props.onChange(saved)` 回放即可稳定复现「旧快照覆盖」(R-B20)。注意 X 会在约 1–7 秒内自行把状态改回,要观察插件行为需在其间反复回放;页面 CSP 禁 `eval`,脚本改动需整段重新注入;在文章编辑页里点「新建」会让新草稿带着上一篇的标题框内容(测试前先回文章列表再新建)。
+- **用回放旧快照做真机自愈测试**:在 X 页面经 React fiber 存下 `props.editorState`,用 `props.onChange(saved)` 回放即可稳定复现「旧快照覆盖」(R-B20)。注意 X 会在约 1–7 秒内自行把状态改回,要观察插件行为需在其间反复回放;2026-12-23 起插件会立刻写回,同一份快照回放超过 3 次后才轮到核对与守护;页面 CSP 禁 `eval`,脚本改动需整段重新注入;在文章编辑页里点「新建」会让新草稿带着上一篇的标题框内容(测试前先回文章列表再新建)。
 - **标题框「已等于目标」不可信**:在编辑页里新建草稿时,X 的标题框与 React 状态都带着上一篇标题、却没存进新草稿。`setTitle` 同标题也要先清空再写回(同值写入 React 不触发 onChange)。
 - **pnpm 11 构建脚本**：esbuild 需在 `pnpm-workspace.yaml` `allowBuilds` 放行。
 - **CJK 字体**：只打包拉丁字体，中文用系统栈。
@@ -316,7 +327,7 @@ pnpm build              # → .output/chrome-mv3
 
 **v0.5.2**(2026-11-30):补丁版本,只含新建草稿残留标题修复(PR #62);作为首次上架商店的版本(0.5.1 未提交商店)。已打 tag、发 GitHub Release,2026-12-01 确认已上架 Chrome 应用商店。
 
-**v0.5.3(计划,原 0.5.2 计划顺延)**:导入后 60 秒守护发现丢图 / 写回原文时通知侧边栏(injector → content → sidepanel 推送通道,补报告失败明细 + toast,新增文案需用户确认措辞),补测 R-A3 / R-B18 / R-B20;已在 main 未发版:图片「已上传但归位失败」现场诊断(PR #64,报告明细附 `diag:` 串,复现后据此定修法);另记 backlog:正文里的 marker 字面量被静默剥离无提示(R-A13)、素材卡 `./cover.png` 显示成「cover.png/.」的 bidi 问题(R-A14)、畸形 cover 值仍显示「来源:frontmatter cover」(R-B9)、新建草稿刷新后侧边栏短暂「未检测到 X 文章编辑页」(R-B15)、R-B20-b 回放场景下草稿落盘残留占位符(时刻不明,随守护通知一并排查)。
+**v0.5.3(计划,原 0.5.2 计划顺延)**:已完成、PR 待合并:多图丢图与 Cmd+Z 修复(2026-12-23,见 §11);其余计划:导入后 60 秒守护发现丢图 / 写回原文时通知侧边栏(injector → content → sidepanel 推送通道,补报告失败明细 + toast,新增文案需用户确认措辞),补测 R-A3 / R-B18 / R-B20;已在 main 未发版:图片「已上传但归位失败」现场诊断(PR #64,报告明细附 `diag:` 串,复现后据此定修法);另记 backlog:正文里的 marker 字面量被静默剥离无提示(R-A13)、素材卡 `./cover.png` 显示成「cover.png/.」的 bidi 问题(R-A14)、畸形 cover 值仍显示「来源:frontmatter cover」(R-B9)、新建草稿刷新后侧边栏短暂「未检测到 X 文章编辑页」(R-B15)、R-B20-b 回放场景下草稿落盘残留占位符(时刻不明,随守护通知一并排查)。
 
 **测试体系(下次单独出方案)**:目前没有 e2e,CI 只跑 compile / lint / vitest / build,injector 与侧边栏组件零自动化。方向:Playwright + 注入模拟 `globalThis.browser` 跑侧边栏;本地真 Draft.js + 仿 X fiber / onChange / onFilesAdded 的测试页跑 injector,并把 R-B20 的旧快照回放做成 CI 用例(仿 X ≠ 真 X,真机清单保留)。新增依赖前先征得同意。
 
@@ -341,6 +352,14 @@ pnpm build              # → .output/chrome-mv3
 ---
 
 ## 11. 最近一次会话小结
+
+**2026-12-23 · 第二十四次会话 · 多图丢图与 Cmd+Z 撤掉整篇(分支 `fix/x-revert-and-undo`,PR 待合并)**:
+- **排查**:读插件历史,11-20 之后 19 次多图导入有 11 次丢图,约 1/10 的图丢失,多数诊断为 `media-lost`。真机监视编辑器状态,确认是 X 自动保存后换回旧内容;Cmd+Z 则是因为整次导入只算一步撤销。
+- **方案与审查**:方案经三轮独立审查(`docs/review/修复方案-2026-12-23-图片丢失与撤销.md`);代码用 check 审查三轮,后两轮只审增量。第一次真机测出「站内新建文章后撤销栈带着上一篇」,修复后重测通过。
+- **真机**:X 换回 26 次全部写回;用户从侧边栏导入 6 图长文、途中切后台,6/6 成功。详见方案 §8,回归用例为清单 §8 的 R-D1–R-D3。
+- **X 自身问题,不修**:新起一段后用输入法连续输入两次,Cmd+Z 失效;未导入过的草稿也会。
+- **工程**:`.npmrc` 固定公开源;`pnpm-workspace.yaml` 把 `core-js` 安装脚本设为不运行,否则安装以失败状态退出、卡住 CI。
+- **接下来**:用户合并 PR → 0.5.3。
 
 **2026-12-01 · 第二十三次会话 · 商店上架收尾 + 发布介绍长文(PR #66)**:
 - **上架**:v0.5.2 已在 Chrome 应用商店上架。商店链接对外统一用短链 `https://chromewebstore.google.com/detail/flnopgiijlphfpjpphcgnlnacnmgodoa`:旧域名 `chrome.google.com/webstore/...` 目前也能跳转,但依赖 Google 的兼容跳转;带插件名 slug 的长链改名后会变。

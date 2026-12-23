@@ -28,6 +28,12 @@ import {
 import { classifyRelocateFailure, relocateFailDetail, type RelocateFailScene } from '@/lib/bridge/relocateDiag';
 import { isSampleResidue, SAMPLE_CHAR, SAMPLE_RESIDUE_SUFFIX } from '@/lib/bridge/sampleResidue';
 import {
+  compactImportHistory,
+  compactSkipReason,
+  isBlankBefore,
+  isHistoryCompacted,
+} from '@/lib/bridge/undoHistory';
+import {
   createSaveTracker,
   isContentSaveUrl,
   QUIESCE_CAP_MS,
@@ -51,6 +57,19 @@ import {
   type ImageSighting,
   type SimpleBlock,
 } from '@/lib/bridge/mediaIdentity';
+import {
+  appendRevertStats,
+  createCompositionGate,
+  createHoldBudget,
+  createRevertWatch,
+  healPatch,
+  uploadBaseline,
+  type CompositionGate,
+  type HealPatch,
+  type HoldBudget,
+  type RevertVerdict,
+  type RevertWatch,
+} from '@/lib/bridge/revertWatch';
 
 /**
  * MAIN world 注入引擎 —— 经 content.ts 的 injectScript 注入,运行于**页面 JS 上下文**
@@ -190,15 +209,19 @@ interface DraftEditorState {
   getCurrentContent(): DraftContentState;
   /** 最近一次变更类型(EditorState.undo/redo 会置为 'undo'/'redo';导入后守护据此让位,先 typeof 守卫)。 */
   getLastChangeType?(): string | null;
-  /** 撤销 / 重做栈(Immutable.Stack<ContentState>;仅撤销诊断读取,先 typeof 守卫)。 */
+  /** 撤销 / 重做栈(Immutable.Stack<ContentState>;撤销诊断、回退名单预置与撤销收拢读取,一律可选)。 */
   getUndoStack?(): DraftStack;
   getRedoStack?(): DraftStack;
+  /** 是否在输入法组合中(只用来取组合判定的初值,先 typeof 守卫;此后只看真实事件)。 */
+  isInCompositionMode?(): boolean;
 }
 
 /** Draft.js EditorState 类(静态方法,从 editorState.constructor 取得)。 */
 interface DraftEditorStateStatic {
   push(editorState: DraftEditorState, content: DraftContentState, changeType: string): DraftEditorState;
   forceSelection(editorState: DraftEditorState, selection: DraftSelection): DraftEditorState;
+  /** 直接改写 EditorState 字段(回退写回用;缺失时不启动监视)。 */
+  set?(editorState: DraftEditorState, put: HealPatch & { selection?: DraftSelection }): DraftEditorState;
 }
 
 export default defineUnlistedScript(() => {
@@ -391,9 +414,274 @@ export default defineUnlistedScript(() => {
       console.warn('[MarkFlow] 目标文章已切换或不在写入流程中,拦截编辑器写入', location.pathname);
       return false;
     }
+    // 登记「提交前的真实内容」:这次提交渲染出来之前,回退监视不得写回,免得盖掉它。
+    revertSession?.watch.noteCommit(readEditorState(node).getCurrentContent(), performance.now());
     (node.props?.onChange as (s: DraftEditorState) => void)(state);
     lastWriteAt = performance.now();
     return true;
+  };
+
+  // -------------------------------------------------------------------------
+  // 回退即写回(判定在 lib/bridge/revertWatch):X 自动保存返回后偶尔把编辑器整体换回更早的 EditorState
+  // 对象,刚归位的图片因此丢失。主提交落盘后开始按内容对象身份监视,发现被换回就立刻把可信状态写回。
+  // 两种读取:readEditorState = 真实状态(settle / 审计 / 诊断 / 探针);readForWrite = 写入用(回退期间
+  // 返回可信状态)。写入函数的判断、找块、构造必须基于同一次 readForWrite。
+  // -------------------------------------------------------------------------
+
+  /** 监视轮询间隔(与真机验证的参数一致;后台标签页会被降到约 1s,故上传 / 核对前另有一致性检查)。 */
+  const REVERT_POLL_MS = 15;
+  /** 等写回落盘的上限(单次等待;不含输入法搁置)。 */
+  const CONSISTENT_WAIT_MS = 1_500;
+  /** 因输入法组合而搁置写回的累计上限(每次导入,含其守护期)。 */
+  const COMPOSITION_HOLD_MS = 10_000;
+
+  /** 编辑器上的输入法组合监听(从有图导入开始,到导入结束;守护接手则到守护停止)。 */
+  type CompositionWatch = { gate: CompositionGate; detach: () => void };
+
+  type RevertSession = {
+    watch: RevertWatch<DraftContentState, DraftEditorState>;
+    /** 本次导入的切文章判定(带闩锁)。 */
+    isSwitched: () => boolean;
+    composition: CompositionWatch;
+    hold: HoldBudget;
+    timer: ReturnType<typeof setInterval>;
+    /** 已交给导入后守护:闸门平时一律禁止,定时器每轮须自己同步换入、复位。 */
+    guarding: boolean;
+  };
+  /** 当前监视(同一时刻至多一个;停止即置空,不能恢复)。 */
+  let revertSession: RevertSession | null = null;
+
+  /** 监视用的编辑器缓存:脱离文档或拿不到 editorState 才重新定位(定位要量几何尺寸,不能每 15ms 做一次)。 */
+  let watchedEditor: { el: HTMLElement; node: FiberStateNode } | null = null;
+  const locateWatchedEditor = (): { el: HTMLElement; node: FiberStateNode } | null => {
+    if (watchedEditor?.el.isConnected && watchedEditor.node.props?.editorState) return watchedEditor;
+    const el = findEditorElement();
+    const node = el ? findDraftStateNode() : null;
+    watchedEditor = el && node ? { el, node } : null;
+    return watchedEditor;
+  };
+
+  const startCompositionWatch = (initial: boolean): CompositionWatch => {
+    const gate = createCompositionGate(initial);
+    const inBody = (e: Event): boolean => !!locateWatchedEditor()?.el.contains(e.target as Node | null);
+    const onStart = (e: Event): void => {
+      if (inBody(e)) gate.start();
+    };
+    const onEnd = (e: Event): void => {
+      if (inBody(e)) gate.end(performance.now());
+    };
+    const onBlur = (e: Event): void => {
+      if (inBody(e)) gate.blur(performance.now());
+    };
+    const handlers: Array<[string, (e: Event) => void]> = [
+      ['compositionstart', onStart],
+      ['compositionend', onEnd],
+      ['focusout', onBlur],
+    ];
+    for (const [type, fn] of handlers) document.addEventListener(type, fn, true);
+    return {
+      gate,
+      detach: () => {
+        for (const [type, fn] of handlers) document.removeEventListener(type, fn, true);
+      },
+    };
+  };
+
+  /**
+   * 停止监视(永久):清定时器,之后一律按真实状态走现有核对。warning 非空时告警。
+   * 输入法监听不在这里摘:监视中途放弃后,撤销收拢仍要知道用户是否在组合输入(见 compactHistory)。
+   */
+  const stopRevertWatch = (warning?: string): void => {
+    const s = revertSession;
+    if (!s) return;
+    revertSession = null;
+    watchedEditor = null;
+    clearInterval(s.timer);
+    s.watch.stop();
+    if (warning) console.warn(`[MarkFlow] 停止监视编辑器回退:${warning}`, s.watch.stats());
+  };
+
+  /** 用真实状态推进监视。已切文章 / 监视放弃时在此停止(切回原文章也不恢复)。 */
+  const observeRevert = (state: DraftEditorState): RevertVerdict => {
+    const s = revertSession;
+    if (!s) return 'stopped';
+    if (s.isSwitched()) {
+      stopRevertWatch();
+      return 'stopped';
+    }
+    const verdict = s.watch.observe(state, performance.now());
+    if (verdict === 'stopped') stopRevertWatch('多次写回后仍被换回同一旧内容,改按现有流程核对');
+    return verdict;
+  };
+
+  /** 可信状态的可写副本(内容对象不变,只改渲染 / 选区相关字段,见 healPatch)。 */
+  const trustedForWrite = (real: DraftEditorState, trusted: DraftEditorState, bodyFocused: boolean): DraftEditorState => {
+    const ESStatic = real.constructor as unknown as DraftEditorStateStatic;
+    // hasFocus 须与实际焦点一致:可信状态若记着「正文有焦点」,重绘光标所在块时 Draft 会把 DOM 选区
+    // 拉回正文(抢标题框焦点);反过来记着「没焦点」则光标不会跟上。
+    const selection = trusted.getSelection().merge({ hasFocus: bodyFocused });
+    return ESStatic.set!(trusted, { ...healPatch(bodyFocused), selection });
+  };
+
+  /** 焦点是否在正文编辑器里。 */
+  const isBodyFocused = (): boolean => !!locateWatchedEditor()?.el.contains(document.activeElement);
+
+  /**
+   * 写入用的读取:回退期间返回可信状态,否则返回真实状态。「读 → 改 → 提交」都用它,且同一次写入只读一次
+   * ——否则插件会基于旧内容构造新内容,把回退固化下来。
+   */
+  const readForWrite = (node: FiberStateNode): DraftEditorState => {
+    const real = readEditorState(node);
+    if (!revertSession || !real) return real;
+    const { watch } = revertSession;
+    if (observeRevert(real) !== 'reverted') return real;
+    const trusted = watch.trusted();
+    return trusted ? trustedForWrite(real, trusted, isBodyFocused()) : real;
+  };
+
+  /** 图片 / 占位数量(写回诊断用)。 */
+  const countMedia = (content: DraftContentState): string => {
+    let media = 0;
+    let markers = 0;
+    content.getBlockMap().forEach((block) => {
+      if (mediaBlockState(content, block)) media += 1;
+      else if (block.getText().includes('__MARKFLOW_IMG_')) markers += 1;
+    });
+    return `图片 ${media} · 占位 ${markers}`;
+  };
+
+  /**
+   * consistent=真实内容可信;healed=本次发出了写回(尚待渲染);held-composition / held-commit=仍是旧内容,但因
+   * 输入法组合 / 有提交未渲染而搁置;stopped=没有监视(未启动或已停),按真实状态处理。
+   */
+  type HealOutcome = 'consistent' | 'healed' | 'held-composition' | 'held-commit' | 'stopped';
+
+  /**
+   * **唯一的写回点**:真实状态是回退时把可信状态写回。全程同步,只经 commitEditorState 提交,服从写入闸门。
+   * 任何异常只停止监视、不外抛(写回是附加保护,不能让它弄失败整次导入)。
+   */
+  const healRevert = (node: FiberStateNode): HealOutcome => {
+    const s = revertSession;
+    if (!s) return 'stopped';
+    try {
+      const real = readEditorState(node);
+      const verdict = observeRevert(real);
+      if (verdict === 'stopped') return 'stopped';
+      if (verdict !== 'reverted') return 'consistent';
+      const now = performance.now();
+      if (s.composition.gate.active(now)) return 'held-composition';
+      const trusted = s.watch.trusted();
+      if (!s.watch.canHeal() || !trusted) return 'held-commit';
+      const next = trustedForWrite(real, trusted, isBodyFocused());
+      s.watch.noteHeal(now);
+      if (!commitEditorState(node, next)) {
+        stopRevertWatch('写回被写入闸门拦截');
+        return 'stopped';
+      }
+      console.warn('[MarkFlow] 编辑器被换回旧内容,已写回', {
+        nth: s.watch.stats().heals,
+        reverted: countMedia(real.getCurrentContent()),
+        restored: countMedia(trusted.getCurrentContent()),
+      });
+      return 'healed';
+    } catch (err) {
+      console.warn('[MarkFlow] 回退写回异常', err);
+      stopRevertWatch('写回异常');
+      return 'stopped';
+    }
+  };
+
+  /**
+   * 此刻是否停在旧内容上(同步)。为真时不得核对、不得上传:旧内容里缺的图多半随后就回来,此时判定会把
+   * 还在的图写回原文或误报丢失。用法固定为 `while (isReverted()) await ensureConsistent();`——循环退出时
+   * 的判断与其后的读取在同一同步段内,中间插不进新的回退。
+   */
+  const isReverted = (): boolean => {
+    if (!revertSession) return false;
+    const node = findDraftStateNode();
+    return !!node && observeRevert(readEditorState(node)) === 'reverted';
+  };
+
+  /**
+   * 写回并等真实内容恢复。返回时要么一致,要么监视已停(超时 / 放弃 / 切文章),由调用方按真实状态继续
+   * (切文章另查 writeBlocked)。输入法搁置单独计入累计上限,不占写回落盘的等待上限。
+   */
+  const ensureConsistent = async (): Promise<void> => {
+    const s = revertSession;
+    if (!s) return;
+    let last = performance.now();
+    let waited = 0;
+    while (revertSession === s) {
+      const node = findDraftStateNode();
+      const outcome = node ? healRevert(node) : 'stopped';
+      if (outcome === 'consistent' || outcome === 'stopped') break;
+      const now = performance.now();
+      if (outcome === 'held-composition') {
+        if (s.hold.hold(now)) stopRevertWatch('用户持续组合输入,等待超过上限');
+      } else {
+        s.hold.release();
+        waited += now - last;
+        if (waited >= CONSISTENT_WAIT_MS) stopRevertWatch('写回未能在限时内生效');
+      }
+      last = now;
+      if (revertSession === s) await delay(REVERT_POLL_MS);
+    }
+    s.hold.release();
+  };
+
+  /**
+   * 守护单轮的一致性检查(同步,调用时闸门已换入):返回 true = 本轮可以核对。刚写回或写回被搁置时返回
+   * false——守护每轮至多一次提交,且停在旧内容上时不能核对。搁置超限则停止监视、按真实状态核对。
+   */
+  const guardConsistent = (): boolean => {
+    const s = revertSession;
+    const node = s ? findDraftStateNode() : null;
+    if (!s || !node) return true;
+    const outcome = healRevert(node);
+    if (outcome === 'held-composition') {
+      if (!s.hold.hold(performance.now())) return false;
+      stopRevertWatch('用户持续组合输入,等待超过上限');
+      return true;
+    }
+    s.hold.release();
+    return outcome === 'consistent' || outcome === 'stopped';
+  };
+
+  /** 启动监视。initial 须是已确认含新块的真实状态;seen 预置导入前的内容对象与状态对象。 */
+  const startRevertWatch = (
+    initial: DraftEditorState,
+    seen: { contents: DraftContentState[]; states: DraftEditorState[] },
+    isSwitched: () => boolean,
+    composition: CompositionWatch,
+  ): RevertWatch<DraftContentState, DraftEditorState> => {
+    const watch = createRevertWatch<DraftContentState, DraftEditorState>(initial, seen.contents, seen.states);
+    const timer = setInterval(() => {
+      const s = revertSession;
+      if (!s) return;
+      try {
+        if (s.isSwitched()) {
+          stopRevertWatch();
+          return;
+        }
+        const node = locateWatchedEditor()?.node;
+        if (!node) return;
+        if (!s.guarding) {
+          healRevert(node); // 导入内:用 runImport 挂着的闸门
+          return;
+        }
+        writeBlocked = s.isSwitched;
+        try {
+          healRevert(node);
+        } finally {
+          writeBlocked = () => true;
+        }
+      } catch (err) {
+        console.warn('[MarkFlow] 回退监视异常', err);
+        stopRevertWatch('监视异常');
+      }
+    }, REVERT_POLL_MS);
+    revertSession = { watch, isSwitched, composition, hold: createHoldBudget(COMPOSITION_HOLD_MS), timer, guarding: false };
+    return watch;
   };
 
   /**
@@ -490,7 +778,7 @@ export default defineUnlistedScript(() => {
    * 写入闸门拦截(已切文章)时也返回 false,调用方须再查 writeBlocked() 区分「marker 丢失」与「已切换」。
    */
   const placeSelectionAtMarker = async (node: FiberStateNode, marker: string): Promise<boolean> => {
-    const es = readEditorState(node);
+    const es = readForWrite(node);
     const loc = findMarkerBlock(es.getCurrentContent(), marker);
     if (!loc) return false;
     const SelStatic = es.getSelection().constructor as unknown as DraftSelectionStatic;
@@ -643,7 +931,7 @@ export default defineUnlistedScript(() => {
    * 单次 blockMap 重排 + 一次 onChange,提交后 settle 等落盘。找不到原文返回 false(不改正文)。
    */
   const relocateLateMedia = async (node: FiberStateNode, entry: LateEntry, mediaKey: string): Promise<boolean> => {
-    const es = readEditorState(node);
+    const es = readForWrite(node);
     const content = es.getCurrentContent();
     const blockMap = content.getBlockMap();
     if (!blockMap.has(mediaKey)) return false;
@@ -721,7 +1009,8 @@ export default defineUnlistedScript(() => {
     if (!pendingLate.length || writeBlocked()) return false;
     const node = findDraftStateNode();
     if (!node) return false;
-    const content = readEditorState(node).getCurrentContent();
+    // 与 relocateLateMedia 的读取在同一同步段内,两次 readForWrite 得到同一内容。
+    const content = readForWrite(node).getCurrentContent();
     const bm = content.getBlockMap();
     let pick: { entry: LateEntry; mediaKey: string } | null = null;
     for (const entry of pendingLate) {
@@ -756,6 +1045,9 @@ export default defineUnlistedScript(() => {
    * 不猜归属);追回会改 selection,随后把光标重钉回本图 marker 再继续等本图——budget 不延长
    * (通道超时预算不放大)。
    * A11:每轮先查写入闸门,切文章即刻返回 MEDIA_WAIT_SWITCHED(不再空等满 budget,也不再归位)。
+   * 编辑器正停在被换回的旧内容上时整轮跳过:不据此判断媒体块出现 / 消失(写回后块会原样回来)。
+   * budget 到点时仍停在旧内容上,则先等恢复再重读一次定结果(图可能早已插好,直接判会误报超时)。这段等待
+   * 不计入 budget,但有上限:输入法搁置全导入累计 10s,写回不生效 1.5s,任一到顶即停止监视、不再等。
    */
   const waitForNewMedia = async (
     before: Set<string>,
@@ -768,7 +1060,14 @@ export default defineUnlistedScript(() => {
     while (Date.now() < deadline) {
       await delay(350);
       if (writeBlocked()) return MEDIA_WAIT_SWITCHED;
-      if (pendingLate.length && (await recoverLateOnce())) {
+      let lastRead = false;
+      if (isReverted()) {
+        if (Date.now() < deadline) continue;
+        while (isReverted()) await ensureConsistent();
+        if (writeBlocked()) return MEDIA_WAIT_SWITCHED;
+        lastRead = true; // 这轮只读本图;晚到图留给后面的追回,免得追回后又直接到点退出
+      }
+      if (!lastRead && pendingLate.length && (await recoverLateOnce())) {
         if (writeBlocked()) return MEDIA_WAIT_SWITCHED;
         const n = findDraftStateNode();
         if (n) await placeSelectionAtMarker(n, marker);
@@ -855,7 +1154,7 @@ export default defineUnlistedScript(() => {
     mediaKey: string,
     opts?: { keepSelection?: boolean },
   ): boolean => {
-    const es = readEditorState(node);
+    const es = readForWrite(node);
     const content = es.getCurrentContent();
     const blockMap = content.getBlockMap();
     const loc = findMarkerBlock(content, marker);
@@ -902,7 +1201,7 @@ export default defineUnlistedScript(() => {
    * 仅当 MEDIA 块本身也不在 blockMap(真丢失)时才返回 false → 交调用方计 imageFail + 写回 fallbackText。
    */
   const relocateMediaByFallbackIndex = (node: FiberStateNode, mediaKey: string): boolean =>
-    readEditorState(node).getCurrentContent().getBlockMap().has(mediaKey);
+    readForWrite(node).getCurrentContent().getBlockMap().has(mediaKey);
 
   /**
    * 把 marker 块整体替换为一段普通文本(上传失败时写回 fallbackText 原文,不静默丢内容)。
@@ -930,7 +1229,7 @@ export default defineUnlistedScript(() => {
     text: string,
     opts?: { keepSelection?: boolean },
   ): string | null => {
-    const es = readEditorState(node);
+    const es = readForWrite(node);
     const content = es.getCurrentContent();
     const blockMap = content.getBlockMap();
     const loc = findMarkerBlock(content, marker);
@@ -1044,7 +1343,7 @@ export default defineUnlistedScript(() => {
   ): 'clean' | 'swept' | 'no-node' => {
     const node = findDraftStateNode();
     if (!node) return 'no-node';
-    const es = readEditorState(node);
+    const es = readForWrite(node);
     const content = es.getCurrentContent();
     const blockMap = content.getBlockMap();
     const toDelete: string[] = [];
@@ -1258,7 +1557,7 @@ export default defineUnlistedScript(() => {
    * 启动导入后守护。每 MARKER_GUARD_INTERVAL_MS 读一次最新 state,只认**本次** markerPrefix 的完整
    * marker(用户正文 / 其他导入的不动),逐图核对(guardReconcileOnce):图在才剥占位(方式同
    * sweepMarkersOnce:单事务、保留同块用户文字、不拽用户光标),图不在则写回原文。切文章 / 新导入开始 /
-   * 到期即停,停时摘掉交互监听并断开正文保存观察。
+   * 到期即停,停时摘掉交互监听、断开正文保存观察,并停止回退监视。
    * 写入闸门:runImport 的 finally 已把 writeBlocked 复位为「一律禁止」;守护每轮**同步**地临时换成
    * 本次的切文章判定、核对完立即复位——全程同步,不会与下一次 runImport 交错(其入口先停守护,
    * 且本函数每轮先查 importInFlight)。
@@ -1268,7 +1567,12 @@ export default defineUnlistedScript(() => {
     isSwitched: () => boolean,
     log: InteractionLog,
     releases: string[],
-    guard: { tracks: ImageTrack[]; baselineMedia: Set<string> | null; saves: SaveWatch },
+    guard: {
+      tracks: ImageTrack[];
+      baselineMedia: Set<string> | null;
+      saves: SaveWatch;
+      composition: CompositionWatch | null;
+    },
   ): void => {
     stopMarkerGuard?.();
     const endedAt = Date.now();
@@ -1281,6 +1585,8 @@ export default defineUnlistedScript(() => {
       if (timer) clearTimeout(timer);
       log.detach();
       guard.saves.disconnect();
+      stopRevertWatch();
+      guard.composition?.detach();
       if (stopMarkerGuard === stop) stopMarkerGuard = null;
     };
     const tick = (): void => {
@@ -1297,7 +1603,8 @@ export default defineUnlistedScript(() => {
         // Cmd+Z 都会还原出 marker、守护又删掉并再压一条,60s 内永远撤销不过这一步。
         const probeNode = findDraftStateNode();
         const probeState = probeNode ? readEditorState(probeNode) : null;
-        const lastChange = probeState?.getLastChangeType?.() ?? null;
+        // 停在旧内容上时不看:那是旧状态自带的撤销标记,不是用户刚按的。
+        const lastChange = isReverted() ? null : (probeState?.getLastChangeType?.() ?? null);
         if (lastChange === 'undo' || lastChange === 'redo') {
           logUndoDiagnostic(probeState!, lastChange, Date.now() - endedAt, releases, guard.saves.tracker);
           stop();
@@ -1316,7 +1623,8 @@ export default defineUnlistedScript(() => {
         };
         writeBlocked = isSwitched;
         try {
-          outcome = guardReconcileOnce(markerPrefix, guard.tracks, guard.baselineMedia);
+          // 每轮至多一次提交:本轮写回了(或写回被搁置、仍停在旧内容上)就不核对,下一轮再说。
+          if (guardConsistent()) outcome = guardReconcileOnce(markerPrefix, guard.tracks, guard.baselineMedia);
         } catch (err) {
           console.warn('[MarkFlow] 导入后守护核对异常', err);
         } finally {
@@ -1390,6 +1698,7 @@ export default defineUnlistedScript(() => {
       timer = setTimeout(tick, MARKER_GUARD_INTERVAL_MS);
     };
     stopMarkerGuard = stop;
+    if (revertSession) revertSession.guarding = true; // 监视随守护继续,由 stop() 一并停止
     timer = setTimeout(tick, MARKER_GUARD_INTERVAL_MS);
   };
 
@@ -1407,24 +1716,48 @@ export default defineUnlistedScript(() => {
    * 上传单张图:钉光标到 marker → 找 onFilesAdded → 交 File → 轮询新 MEDIA → 归位 + 清 marker。
    * 失败按路径回具体原因码——此前只回 boolean,8 条互异失败路径在调用点被统一猜成「超时」,
    * 失败明细的诊断价值在最复杂的 upload 阶段归零(review 批次三)。失败均由调用方写回 fallbackText。
+   * 上传前必须先等编辑器一致:X 会基于当时的真实状态插图,停在旧内容上时上传会把回退固化下来。
+   * owner:本图账本与全部账本,用于把其他已登记图片的 key 并入上传前快照(见 uploadBaseline)。
    */
-  const uploadOneImage = async (marker: string, file: File, budgetMs: number): Promise<UploadOutcome> => {
+  const uploadOneImage = async (
+    marker: string,
+    file: File,
+    budgetMs: number,
+    owner: { self: ImageTrack | null; tracks: ImageTrack[] },
+  ): Promise<UploadOutcome> => {
     // A11:各写入点前后都查写入闸门,切文章即返回 switched(区别于普通失败,调用方不写回原文)。
     if (writeBlocked()) return { ok: false, switched: true };
-    let node = findDraftStateNode();
-    if (!node) return { ok: false, reason: 'upload-no-editor' };
-    // placeSelectionAtMarker 内部已 settle 等 selection 落盘(B1);这 80ms 留给 DOM selection 同步。
-    if (!(await placeSelectionAtMarker(node, marker))) {
-      return writeBlocked() ? { ok: false, switched: true } : { ok: false, reason: 'upload-marker-lost' };
+    let node: FiberStateNode | null = null;
+    /** 首次发现停在旧内容上的时刻:此后等一致、重钉光标的耗时都从上传预算里扣(通道超时不随之放大)。 */
+    let revertedAt: number | null = null;
+    for (let round = 0; ; round += 1) {
+      node = findDraftStateNode();
+      if (!node) return { ok: false, reason: 'upload-no-editor' };
+      // placeSelectionAtMarker 内部已 settle 等 selection 落盘(B1);这 80ms 留给 DOM selection 同步。
+      if (!(await placeSelectionAtMarker(node, marker))) {
+        return writeBlocked() ? { ok: false, switched: true } : { ok: false, reason: 'upload-marker-lost' };
+      }
+      await delay(80);
+      if (!isReverted()) break;
+      revertedAt ??= performance.now();
+      while (isReverted()) await ensureConsistent();
+      if (writeBlocked()) return { ok: false, switched: true };
+      // 写回的状态光标未必在占位处,重钉一次;反复回退时不再重钉(归位按占位找位置,不靠光标)。
+      if (round >= 2) break;
     }
-    await delay(80);
 
+    // 从上面跳出循环到调用 onFilesAdded 全程同步:快照与上传基于同一个已确认一致的状态。
     node = findDraftStateNode();
     if (!node) return { ok: false, reason: 'upload-no-editor' };
     const onFilesAdded = findOnFilesAdded();
     if (!onFilesAdded) return { ok: false, reason: 'upload-no-callback' };
-    const before = snapshotMediaKeys(node);
+    const before = uploadBaseline(
+      snapshotMediaKeys(node),
+      claimedMediaKeys(owner.tracks, owner.self, extraClaimedKeys()),
+      owner.self?.key ?? null,
+    );
 
+    const waitedMs = revertedAt === null ? 0 : performance.now() - revertedAt;
     // 计数放在闸门复查之前、不插在闸门与调用之间(结构断言要求调用前就近有闸门检查);被拦下时多计
     // 一次无害——已切文章,调用方随即按切换返回,不会再走收尾稳定窗。
     filesAddedCount += 1;
@@ -1437,7 +1770,7 @@ export default defineUnlistedScript(() => {
       return { ok: false, reason: 'upload-exception', detail: String(err) };
     }
 
-    const media = await waitForNewMedia(before, budgetMs, marker);
+    const media = await waitForNewMedia(before, Math.max(0, budgetMs - waitedMs), marker);
     if (media === MEDIA_WAIT_SWITCHED) return { ok: false, switched: true };
     // 无新 MEDIA 块,或有块但未确认(无 mediaId 且稳定性未达标)→ 未确认成功,交调用方降级。
     if (!media || !media.confirmed) return { ok: false, reason: 'upload-timeout', pendingKey: media?.key };
@@ -1768,7 +2101,7 @@ export default defineUnlistedScript(() => {
     if (writeBlocked()) return 'switched';
     const node = findDraftStateNode();
     if (!node) return 'absent';
-    const loc = findMarkerBlock(readEditorState(node).getCurrentContent(), t.marker);
+    const loc = findMarkerBlock(readForWrite(node).getCurrentContent(), t.marker);
     if (!loc) return 'absent';
     const n = t.imageIndex + 1;
     if (loc.exact && t.key) {
@@ -1815,6 +2148,7 @@ export default defineUnlistedScript(() => {
   const reviveLostTracks = async (ctx: ReconcileCtx): Promise<'switched' | 'done'> => {
     for (const t of ctx.tracks) {
       if (!t.lostCounted) continue;
+      while (isReverted()) await ensureConsistent();
       if (writeBlocked()) return 'switched';
       const node = findDraftStateNode();
       if (!node) return 'done';
@@ -1877,7 +2211,7 @@ export default defineUnlistedScript(() => {
     } else {
       try {
         // 预算同上传循环(≥ PENDING_CAP_MS);通道超时已按 MAX_REUPLOADS_PER_IMPORT 张补传预留(见 content.ts)。
-        outcome = await uploadOneImage(t.marker, file, IMAGE_UPLOAD_BUDGET_MS);
+        outcome = await uploadOneImage(t.marker, file, IMAGE_UPLOAD_BUDGET_MS, { self: t, tracks: ctx.tracks });
       } catch (e) {
         console.warn('[MarkFlow] 补传异常', e);
         outcome = { ok: false, reason: 'upload-exception', detail: String(e) };
@@ -1899,6 +2233,8 @@ export default defineUnlistedScript(() => {
       console.warn('[MarkFlow] 图片被编辑器回退丢失,已在原位补传', { image: n, via: outcome.via });
       return 'done';
     }
+    while (isReverted()) await ensureConsistent();
+    if (writeBlocked()) return 'switched';
     const node = findDraftStateNode();
     if (node) {
       // 补传失败期间 X 可能又回退到较新的快照、原图回来了:先复查,按原身份(块 key / mediaId)认得回
@@ -1935,12 +2271,14 @@ export default defineUnlistedScript(() => {
    * 补传后复核与封面后终核(不再补传,图不在、占位在 → 写回原文)。A11:每张前后查闸门。
    * 读不到编辑器节点返回 'no-node'(本轮其余图不核对):本次占位在兜底清扫里一律受保护,首核 / 复核
    * 跳过的交终核;终核也跳过的交 runImport 的残留审计(图不在 → 报 image-lost;图在 → 重新归位)。
+   * 每张图决策前先等编辑器一致(而非只在每轮开头):前一张的补传 / 写回可长达数十秒,期间随时可能又被换回。
    */
   const reconcileImages = async (
     ctx: ReconcileCtx,
     allowReupload: boolean,
   ): Promise<'switched' | 'done' | 'no-node'> => {
     for (const t of ctx.tracks) {
+      while (isReverted()) await ensureConsistent();
       if (writeBlocked()) return 'switched';
       const node = findDraftStateNode();
       if (!node) {
@@ -2086,7 +2424,7 @@ export default defineUnlistedScript(() => {
     };
     const node = findDraftStateNode();
     if (!node) return out;
-    const content = readEditorState(node).getCurrentContent();
+    const content = readForWrite(node).getCurrentContent();
     const decisions = new Map<string, ImageAction>();
     let restore: ImageTrack | null = null;
     /** 可重新归位的图(决策 relocate、占位块独占、有 MEDIA key)。 */
@@ -2162,6 +2500,60 @@ export default defineUnlistedScript(() => {
     );
     return out;
   };
+
+  /** 收拢落盘的等待上限(每次尝试)。 */
+  const COMPACT_WAIT_MS = 1_500;
+
+  /**
+   * 把本次导入在撤销栈里收成一步(构造与理由见 lib/bridge/undoHistory)。只在 runImport 成功路径的最后调用:
+   * 审计之后(其写入一并收进去)、守护启动之前。每次尝试都重读状态、重判跳过条件;未落盘重试一次。
+   * 任何失败只告警,不影响导入结果;不走 settle,免得把超时记进导入报告。
+   */
+  const compactHistory = async (opts: {
+    before: DraftEditorState;
+    /** 本次导入的非图片块 key。 */
+    textKeys: string[];
+    userUndid: () => boolean;
+    composing: () => boolean;
+  }): Promise<void> => {
+    try {
+      const wasEmpty = isBlankBefore(opts.before, isSampleResidue);
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        while (isReverted()) await ensureConsistent();
+        if (writeBlocked()) return;
+        const node = findDraftStateNode();
+        if (!node) break;
+        const current = readForWrite(node);
+        const blockMap = current.getCurrentContent().getBlockMap();
+        const skip = compactSkipReason(current, {
+          userUndid: opts.userUndid(),
+          composing: opts.composing(),
+          importGone: opts.textKeys.length > 0 && !opts.textKeys.some((k) => blockMap.has(k)),
+        });
+        if (skip) {
+          console.warn('[MarkFlow] 跳过撤销历史收拢', { reason: skip });
+          return;
+        }
+        const next = compactImportHistory({ current, before: opts.before, wasEmpty });
+        if (!next) {
+          console.warn('[MarkFlow] 页面编辑器缺少所需方法,未收拢撤销历史');
+          return;
+        }
+        if (!commitEditorState(node, next)) return; // 已切文章:runImport 随后如实返回
+        const deadline = Date.now() + COMPACT_WAIT_MS;
+        for (;;) {
+          const landed = findDraftStateNode();
+          if (landed && isHistoryCompacted(readEditorState(landed), next)) return;
+          if (Date.now() >= deadline) break;
+          await delay(50);
+        }
+      }
+      console.warn('[MarkFlow] 撤销历史收拢未落盘,Cmd+Z 仍可能撤掉整次导入');
+    } catch (err) {
+      console.warn('[MarkFlow] 撤销历史收拢异常', err);
+    }
+  };
+
   /**
    * 派发**完整鼠标事件序列**(pointer/mouse down→up→click)。裸 `.click()` 对某些 React
    * 组件(处理器挂在 pointerdown/mousedown、或依赖真实事件序列)偶发不触发——X 裁剪弹窗的
@@ -2293,6 +2685,10 @@ export default defineUnlistedScript(() => {
     // 导入后守护(见 startMarkerGuard):新导入开始先停旧守护;交互时间线从本次开始记录,
     // 成功且有图时交给守护在其结束时摘监听,否则在 finally 摘掉。
     stopMarkerGuard?.();
+    stopRevertWatch();
+    let composition: CompositionWatch | null = null;
+    /** 本次导入的监视器(停止后仍可读统计);未启动为 null。 */
+    let revertWatch: RevertWatch<DraftContentState, DraftEditorState> | null = null;
     const interactionLog = startInteractionLog();
     // 正文保存观察(收尾保存稳定窗 + 守护诊断用,只读;内部吞掉构造异常,不会抛)。与交互时间线同生命周期:
     // 守护接手时由守护停止时断开,否则 finally 断开。
@@ -2314,8 +2710,16 @@ export default defineUnlistedScript(() => {
     // 宁可误停也不写错文章。规则见 lib/bridge/articleGuard.ts。
     const baselinePathname = location.pathname;
     lastImportPathname = baselinePathname; // 供导入后的 setTitle 复核(不在 finally 清空)
-    const articleSwitched = (): boolean =>
-      isArticleSwitched({ baselinePathname, expectedArticleId, currentPathname: location.pathname });
+    // 永久闩锁:一旦切走过,切回来也算已切换——编辑器此时可能装着另一篇(或缓存的旧版),继续写会写错
+    // 文章;本次剩余写入全部停止并如实返回「已切换」。回退监视随之停止。
+    let switchedAway = false;
+    const articleSwitched = (): boolean => {
+      if (!switchedAway && isArticleSwitched({ baselinePathname, expectedArticleId, currentPathname: location.pathname })) {
+        switchedAway = true;
+        stopRevertWatch();
+      }
+      return switchedAway;
+    };
     // B2 晚到追回的模块级账本按次清零;A11 起所有编辑器写入统一服从本次的切文章闸门
     // (commitEditorState / 封面 / 晚到追回;finally 复位为一律禁止)。
     pendingLate = [];
@@ -2344,6 +2748,9 @@ export default defineUnlistedScript(() => {
       }
       let draftNode = findDraftStateNode();
       if (!draftNode) return { ok: false, error: 'draft state node not found' };
+      const originalState = readEditorState(draftNode);
+      // 回退监视只为图片服务:仅有图导入启用。输入法监听须早于监视启动,免得漏掉已经开始的组合输入。
+      if (imageCount > 0) composition = startCompositionWatch(originalState.isInCompositionMode?.() === true);
 
       // --- 取样本字符 -------------------------------------------------------
       stage = 'sample character';
@@ -2416,10 +2823,11 @@ export default defineUnlistedScript(() => {
       const emptyBlockData = sampleBlock.getData().clear();
 
       // append 语义:现有内容为空(所有块 text 均为空)时等价 replace。
-      let contentEmpty = true;
+      let currentText = '';
       blockMap.forEach((b) => {
-        if (b.getText().length > 0) contentEmpty = false;
+        currentText += b.getText();
       });
+      const contentEmpty = currentText === '';
       const effectiveMode: ImportMode = forcedReplace || contentEmpty ? 'replace' : mode;
       if (import.meta.env.DEV) console.info('[MarkFlow] 写入模式', { effectiveMode, forcedReplace, contentEmpty });
 
@@ -2557,6 +2965,30 @@ export default defineUnlistedScript(() => {
         const bm = c.getBlockMap();
         return built.every(([k]) => bm.has(k));
       });
+      if (composition) {
+        // 可信状态必须从「已含新块的真实状态」起步:确认不到就不监视,否则会把旧内容当成正常状态反复写回。
+        const landedNode = findDraftStateNode();
+        const landedState = landedNode ? readEditorState(landedNode) : null;
+        const landedMap = landedState?.getCurrentContent().getBlockMap();
+        if (landedState && landedMap && built.every(([k]) => landedMap.has(k)) && typeof EditorStateClass.set === 'function') {
+          revertWatch = startRevertWatch(
+            landedState,
+            {
+              contents: [
+                originalState.getCurrentContent(),
+                contentState,
+                next.getCurrentContent(),
+                ...(originalState.getUndoStack?.().toArray?.() ?? []), // X 也可能换回更早保存时的内容
+              ],
+              states: [originalState, editorState],
+            },
+            articleSwitched,
+            composition,
+          );
+        } else {
+          console.warn('[MarkFlow] 未确认正文已落盘,本次导入不监视编辑器回退');
+        }
+      }
       if (effectiveMode === 'replace') {
         const ourKeys = new Set(built.map(([k]) => k));
         // 重读一轮最新 blockMap 并重数命中的新块 key。X 的 onChange 是异步 commit
@@ -2577,6 +3009,7 @@ export default defineUnlistedScript(() => {
           // 首轮不达标不立即判失败:X 可能尚未 commit 完,再等一轮重读最新 blockMap 复核,
           // 给 X 足够时间落盘,消除「150ms 读到旧 state → hit 偏小」的误报。
           await delay(200);
+          while (isReverted()) await ensureConsistent(); // 刚好被换回旧内容时重数会误判整次导入失败
           hit = countHits();
         }
         if (hit < blocks.length) {
@@ -2656,7 +3089,7 @@ export default defineUnlistedScript(() => {
         }
         let outcome: UploadOutcome;
         try {
-          outcome = await uploadOneImage(marker, file, IMAGE_UPLOAD_BUDGET_MS);
+          outcome = await uploadOneImage(marker, file, IMAGE_UPLOAD_BUDGET_MS, { self: tracks[imageIndex] ?? null, tracks });
         } catch (e) {
           console.warn('[MarkFlow] 图片上传异常', e);
           outcome = { ok: false, reason: 'upload-exception', detail: String(e) };
@@ -2821,6 +3254,8 @@ export default defineUnlistedScript(() => {
       // 跳过并报 clean,若审计只在 !sweepConfirmedClean 时跑,残片就静默留在正文。本次随机
       // 前缀不会与用户正文撞车(用户写 `__MARKFLOW_IMG_` 字面量不含随机段),据此精确识别。
       if (imageMarkers.length || !sweepConfirmedClean) {
+        while (isReverted()) await ensureConsistent();
+        if (articleSwitched()) return { ok: false, error: ARTICLE_SWITCHED_ERROR, committed };
         const node = findDraftStateNode();
         if (node) {
           const auditContent = readEditorState(node).getCurrentContent();
@@ -2843,8 +3278,14 @@ export default defineUnlistedScript(() => {
           });
           for (const idx of residueIdx) {
             const t = tracks[idx];
+            // 每张决策前重新等一致并重读:处理前一张要等落盘,期间可能又被换回;写回后占位已不在则无需再报。
+            while (isReverted()) await ensureConsistent();
+            if (articleSwitched()) return { ok: false, error: ARTICLE_SWITCHED_ERROR, committed };
+            const latestNode = findDraftStateNode();
+            const latest = latestNode ? readEditorState(latestNode).getCurrentContent() : auditContent;
+            if (t && findMarkerBlock(latest, t.marker) === null) continue;
             if (t && t.expected === 'placed') {
-              if (!observeTrack(auditContent, t, tracks, initialMedia).mediaPresent) {
+              if (!observeTrack(latest, t, tracks, initialMedia).mediaPresent) {
                 // 已归位的图却认不回(终核读不到编辑器节点而跳过,或终核之后又被回退):这行占位是它仅剩的
                 // 位置锚点,报 marker-residue 会引导用户把它当垃圾删掉——改报 image-lost(计入 imageFail),
                 // 并转为「应为原文」,导入后守护随后把占位写回该图原文。
@@ -2861,6 +3302,8 @@ export default defineUnlistedScript(() => {
                 return { ok: false, error: ARTICLE_SWITCHED_ERROR, committed };
               }
               // 读最新 state 复核:占位确已不在才算收口;仍在(写入未落地)则如实报残留。
+              while (isReverted()) await ensureConsistent();
+              if (articleSwitched()) return { ok: false, error: ARTICLE_SWITCHED_ERROR, committed };
               const after = findDraftStateNode();
               // 读不到节点时无法确认已收口:保守地照报残留,不静默放过(复审 N2)。
               if (after && findMarkerBlock(readEditorState(after).getCurrentContent(), t.marker) === null) continue;
@@ -2877,6 +3320,9 @@ export default defineUnlistedScript(() => {
       // 放在封面之后,给末张超时图的晚到上传多留时间被「看见」(此时不再归位,只上报)。
       // 不计 imageFail(同 marker-residue,在 imageFail 取值之后才推入明细)。
       let orphanMedia = 0;
+      while (isReverted()) await ensureConsistent();
+      // 审计期间切走过(哪怕又切回):如实返回已切换,不报成功、不启动守护。
+      if (articleSwitched()) return { ok: false, error: ARTICLE_SWITCHED_ERROR, committed };
       if (initialMedia) {
         const node = findDraftStateNode();
         if (node) {
@@ -2917,6 +3363,22 @@ export default defineUnlistedScript(() => {
         }
       }
 
+      // --- 撤销历史收拢:最后一次写入,此后只剩守护的修补 ---
+      stage = 'compact-history';
+      await compactHistory({
+        // 空稿取样用取样之前的状态(取样字符不算用户内容);但等取样期间正文才载入、或用户打了字时,那些内容
+        // 只在取样之后的状态里,必须以它为准,否则收拢后再也撤不回来。
+        before: forcedReplace && !isSampleResidue(currentText) ? editorState : originalState,
+        textKeys: built.filter((_, i) => blocks[i]?.kind !== 'image').map(([k]) => k),
+        userUndid: () => revertWatch?.stats().userHistory === true,
+        composing: () => composition?.gate.active(performance.now()) === true,
+      });
+      if (articleSwitched()) return { ok: false, error: ARTICLE_SWITCHED_ERROR, committed };
+
+      // 回退统计随失败明细落盘:区分「没发生过回退却丢图」与「写回没救回来」。
+      if (revertWatch) {
+        for (const f of imageFailures) if (f.stage === 'upload') f.detail = appendRevertStats(f.detail, revertWatch.stats());
+      }
       if (import.meta.env.DEV) console.info('[MarkFlow] 写入成功', { blockCount: blocks.length, effectiveMode, imageOk, imageFail, coverSet });
       if (imageFailures.length) console.warn('[MarkFlow] 图片失败明细', imageFailures);
       if (settleTimeouts.length) console.warn('[MarkFlow] settle 超时阶段', settleTimeouts);
@@ -2925,6 +3387,7 @@ export default defineUnlistedScript(() => {
           tracks,
           baselineMedia: initialMedia,
           saves: saveWatch,
+          composition,
         });
         guardStarted = true;
       }
@@ -2963,9 +3426,13 @@ export default defineUnlistedScript(() => {
       writeBlocked = () => true;
       pendingLate = [];
       importInFlight = false;
+      const reverted = revertWatch?.stats();
+      if (reverted?.reverts) console.warn('[MarkFlow] 本次导入期间编辑器被换回旧内容(汇总)', reverted);
       if (!guardStarted) {
         interactionLog.detach();
         saveWatch.disconnect();
+        stopRevertWatch();
+        composition?.detach();
       }
     }
   };
