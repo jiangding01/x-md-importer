@@ -96,6 +96,18 @@ function ungatedCalls(code: string, pattern: RegExp, window = 160): string[] {
 
 const CODE = stripComments(RAW);
 
+/** 取目标语句的位置;找不到即断言失败——否则 indexOf 的 -1 会让「先后」「区间内没有」类断言误通过。 */
+function mustFind(body: string, target: string, from = 0): number {
+  const at = body.indexOf(target, from);
+  expect(at, `找不到 ${target}`).toBeGreaterThanOrEqual(0);
+  return at;
+}
+/** [from, to) 之间的代码;两端都必须存在且顺序正确。 */
+function between(body: string, from: string, to: string): string {
+  const start = mustFind(body, from);
+  return body.slice(start, mustFind(body, to, start));
+}
+
 describe('injector 写入闸门(A11 结构回归)', () => {
   it('扫描器自检:能命中直接调用,且不把 typeof 探测与注释算进去', () => {
     const sample = [
@@ -201,6 +213,106 @@ describe('injector 写入闸门(A11 结构回归)', () => {
     expect(body).not.toMatch(/\bawait\b/);
     expect(body).not.toMatch(/\brelocateMediaToMarker\(/);
     expect(body).not.toMatch(/\breplaceMarkerWithText\(/);
+  });
+
+  it('回退写回:healRevert 只经 commitEditorState 写入、全程同步,且是唯一的写回点', () => {
+    const body = functionSpan(CODE, 'healRevert')!.body;
+    expect(body).toMatch(/\bcommitEditorState\(/);
+    expect(body).not.toMatch(/\b(?:await|async)\b/);
+    expect(functionSpan(CODE, 'guardConsistent')!.body).not.toMatch(/\b(?:await|async)\b/);
+    // noteHeal 只在写回点登记:别处出现即意味着另有写回路径
+    expect([...CODE.matchAll(/\.noteHeal\(/g)]).toHaveLength(1);
+    expect(body).toContain('.noteHeal(');
+  });
+
+  it('写入函数的读-改-写一律用 readForWrite,不直接读真实状态', () => {
+    for (const name of [
+      'placeSelectionAtMarker',
+      'relocateLateMedia',
+      'relocateMediaToMarkerOnce',
+      'replaceMarkerWithTextOnce',
+      'sweepMarkersOnce',
+      'guardReconcileOnce',
+    ]) {
+      const body = functionSpan(CODE, name)!.body;
+      expect([...body.matchAll(/\breadForWrite\(/g)], name).toHaveLength(1); // 判断、找块、构造基于同一次读取
+      expect(body, name).not.toMatch(/\breadEditorState\(/);
+    }
+    expect(functionSpan(CODE, 'settle')!.body).not.toContain('readForWrite(');
+  });
+
+  it('回退监视的定时器:停止时清除;守护停止、导入 finally、切文章闩锁都会停止监视', () => {
+    expect(functionSpan(CODE, 'stopRevertWatch')!.body).toContain('clearInterval(');
+    const guard = functionSpan(CODE, 'startMarkerGuard')!.body;
+    expect(between(guard, 'const stop =', 'const tick =')).toContain('stopRevertWatch(');
+    const run = functionSpan(CODE, 'runImport')!.body;
+    const finallyAt = run.lastIndexOf('} finally {');
+    expect(finallyAt).toBeGreaterThan(0);
+    expect(run.slice(finallyAt)).toContain('stopRevertWatch(');
+    const latch = between(run, 'const articleSwitched =', 'writeBlocked = articleSwitched');
+    expect(latch).toMatch(/switchedAway\s*=\s*true/);
+    expect(latch).toContain('stopRevertWatch(');
+    expect(latch).toContain('return switchedAway');
+    expect([...CODE.matchAll(/switchedAway\s*=\s*false\s*;/g)]).toHaveLength(1); // 只初始化一次,不复位
+  });
+
+  it('输入法监听只在两处摘:守护停止时、导入 finally 且守护未接手时;停止监视不摘', () => {
+    expect([...CODE.matchAll(/omposition\??\.detach\(/g)]).toHaveLength(2);
+    const guard = functionSpan(CODE, 'startMarkerGuard')!.body;
+    expect(between(guard, 'const stop =', 'const tick =')).toContain('guard.composition?.detach()');
+    const run = functionSpan(CODE, 'runImport')!.body;
+    const finallyAt = run.lastIndexOf('} finally {');
+    expect(finallyAt).toBeGreaterThan(0);
+    const notHandedOver = run.slice(mustFind(run, 'if (!guardStarted) {', finallyAt));
+    expect(notHandedOver.slice(0, mustFind(notHandedOver, '}'))).toContain('composition?.detach()');
+  });
+
+  it('主提交后重数命中块数之前先等编辑器一致', () => {
+    // 目前监视只在确认新块全部落盘后启动,重数分支走到时尚无监视;此断言防日后调整启动时机时漏掉等待。
+    const run = functionSpan(CODE, 'runImport')!.body;
+    const recount = run.slice(mustFind(run, 'let hit = countHits()'));
+    expect(recount).toMatch(/while \(isReverted\(\)\) await ensureConsistent\(\);\s*hit = countHits\(\)/);
+  });
+
+  it('回退监视的守护期写回:换入闸门后必有 finally 复位', () => {
+    const body = functionSpan(CODE, 'startRevertWatch')!.body;
+    const swapAt = body.search(/\bwriteBlocked\s*=\s*s\.isSwitched\s*;/);
+    expect(swapAt).toBeGreaterThan(0);
+    const finallyAt = body.indexOf('finally {', swapAt);
+    expect(finallyAt).toBeGreaterThan(swapAt);
+    expect(body.slice(swapAt, finallyAt)).toContain('healRevert(');
+    expect(body.slice(finallyAt)).toMatch(/^finally \{\s*writeBlocked\s*=\s*\(\)\s*=>\s*true\s*;/);
+  });
+
+  it('守护每轮先查一致性再核对(写回成功或被搁置则本轮不核对)', () => {
+    const body = functionSpan(CODE, 'startMarkerGuard')!.body;
+    expect(body).toMatch(/if \(guardConsistent\(\)\) outcome = guardReconcileOnce\(/);
+  });
+
+  it('上传前先等编辑器一致,其后到 onFilesAdded 之间没有 await', () => {
+    const body = functionSpan(CODE, 'uploadOneImage')!.body;
+    const checkAt = body.lastIndexOf('while (isReverted()) await ensureConsistent()');
+    const callAt = body.search(/(?<![\w.])onFilesAdded\(/);
+    expect(checkAt).toBeGreaterThan(0);
+    expect(callAt).toBeGreaterThan(checkAt);
+    const gap = body.slice(checkAt + 'while (isReverted()) await ensureConsistent()'.length, callAt);
+    expect(gap).not.toMatch(/\bawait\b/);
+    mustFind(gap, 'snapshotMediaKeys(');
+  });
+
+  it('逐图决策之前都等编辑器一致(核对 / 丢图复查 / 补传失败复查)', () => {
+    const wait = 'while (isReverted()) await ensureConsistent()';
+    for (const [name, decision] of [
+      ['reconcileImages', 'observeTrack('],
+      ['reviveLostTracks', 'observeImage('],
+      ['reuploadTrack', 'observeImage('],
+    ] as const) {
+      const body = functionSpan(CODE, name)!.body;
+      const at = mustFind(body, decision);
+      const waitAt = body.lastIndexOf(wait, at);
+      expect(waitAt, name).toBeGreaterThan(name === 'reuploadTrack' ? 0 : mustFind(body, 'for (const t of'));
+      expect(body.slice(waitAt + wait.length, at), name).not.toMatch(/\bawait\b/);
+    }
   });
 
   it('runImport 入口挂上切文章闸门,finally 复位为一律禁止', () => {
